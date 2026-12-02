@@ -16,6 +16,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from images import normalize_attachments
+
 
 class ProviderError(RuntimeError):
     """A safe, user-facing provider failure, without credentials or raw bodies."""
@@ -213,10 +215,44 @@ class ProviderTransport:
         if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
             raise ProviderError("The model request is invalid.")
         messages = []
+        request_attachments = []
         for item in payload["messages"]:
             if not isinstance(item, dict) or item.get("role") not in {"system", "user", "assistant"} or not isinstance(item.get("content"), str):
                 raise ProviderError("The model request contains an invalid message.")
-            messages.append({"role": item["role"], "content": item["content"]})
+            try:
+                attachments = normalize_attachments(item.get("attachments"))
+            except ValueError:
+                raise ProviderError("The image attachments are invalid. Use PNG, JPEG or WebP files within the upload limits.") from None
+            message = {"role": item["role"], "content": item["content"]}
+            if attachments:
+                if item["role"] != "user":
+                    raise ProviderError("Image attachments are allowed only on user messages.")
+                request_attachments.extend(attachments)
+                if cfg.provider == "ollama":
+                    message["images"] = [attachment["data_base64"] for attachment in attachments]
+                elif cfg.provider == "anthropic":
+                    message["content"] = [
+                        {"type": "image", "source": {"type": "base64", "media_type": attachment["mime_type"],
+                                                      "data": attachment["data_base64"]}}
+                        for attachment in attachments
+                    ]
+                    if item["content"]:
+                        message["content"].append({"type": "text", "text": item["content"]})
+                else:
+                    message["content"] = [{"type": "text", "text": item["content"]}] if item["content"] else []
+                    message["content"].extend(
+                        {"type": "image_url", "image_url": {"url": "data:" + attachment["mime_type"] +
+                                                           ";base64," + attachment["data_base64"]}}
+                        for attachment in attachments
+                    )
+            messages.append(message)
+        # Also apply the shared count/size limits to the complete request,
+        # rather than permitting every historical turn its own image budget.
+        if request_attachments:
+            try:
+                normalize_attachments(request_attachments)
+            except ValueError:
+                raise ProviderError("The image attachments exceed the upload limits for one request.") from None
         schema = payload.get("format")
         schema = schema if isinstance(schema, dict) else None
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -261,6 +297,8 @@ class ProviderTransport:
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 1800:
             raise ValueError("Choose a finite request timeout of at most 1800 seconds.")
         url, body, headers = self._request_spec(payload)
+        image_values = [attachment["data_base64"] for message in payload["messages"]
+                        for attachment in (message.get("attachments") or [])]
         request = Request(url, data=json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8"), headers=headers, method="POST")
         try:
             with self.opener.open(request, timeout=timeout) as response:
@@ -271,6 +309,10 @@ class ProviderTransport:
         except HTTPError as exc:
             code = exc.code
             detail = _http_error_detail(exc, self.config.api_key)
+            # A provider may reflect input image data, including partial data,
+            # in its error body. Retain status guidance without that body.
+            if image_values:
+                detail = ""
             advice = {
                 400: "Check the model ID and output mode. Some models need JSON-object or prompted JSON mode.",
                 401: "Check your API key.", 403: "Check account access, permissions and regional availability.",
@@ -278,6 +320,8 @@ class ProviderTransport:
                 429: "Your provider's quota or rate limit was reached. Check API billing or retry later.",
                 503: "The service or selected model is temporarily unavailable. Retry later, or choose another model available in your API account.",
             }.get(code, "The provider could not complete the request. Retry later or check its status.")
+            if image_values and code in {400, 404, 413, 415, 422}:
+                advice += " For screenshots, choose a model that supports image input, or remove the attachments and paste the report text. Check the provider's image size limits too."
             if detail:
                 advice += " Provider details: " + detail
             raise ProviderError(f"Model provider returned HTTP {code}. {advice}") from None
@@ -287,7 +331,10 @@ class ProviderTransport:
             raise ProviderError("Could not reach the model provider. Check the connection, API address and local model server.") from None
         except (ValueError, UnicodeError):
             raise ProviderError("The model provider returned an unreadable response. Check the API address and model compatibility.") from None
-        return self._normalize(data)
+        result = self._normalize(data)
+        for value in image_values:
+            result = _redact(result, value)
+        return result
 
     def _normalize(self, data):
         if not isinstance(data, dict) or data.get("error"):

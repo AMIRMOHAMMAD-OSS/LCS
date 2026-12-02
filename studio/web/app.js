@@ -3,6 +3,8 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const DEFAULT_HOST = {name: "Escherichia coli str. K-12 substr. MG1655", id: 7917};
+  const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
+  const MAX_IMAGES = 3, MAX_IMAGE_BYTES = 5 * 1024 * 1024, MAX_IMAGE_TOTAL = 10 * 1024 * 1024;
   const ui = {
     state: null, health: null, preferredHost: {...DEFAULT_HOST}, hostChosen: false,
     connected: false, sending: false, pollTimer: null, pollActive: false,
@@ -10,11 +12,13 @@
     selectedRegions: new Map(), expandedIssues: new Set(), hostSearchTimer: null,
     hostSearchId: 0, currentConversationId: null, healthTimer: null,
     settings: null, settingsBusy: false, setupShown: false,
+    pendingImages: [], readingImages: false, attachmentEpoch: 0, imageReaders: new Set(),
   };
   const iconPaths = {
     copy: '<rect x="7" y="7" width="10" height="11" rx="2"/><path d="M13 7V4a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
     document: '<path d="M12 2H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7l-5-5Z"/><path d="M12 2v5h5M7 11h6M7 14h6"/>',
     dna: '<path d="M6 3c0 7 8 7 8 14M14 3c0 7-8 7-8 14M7 5h6M8 9h4M7 15h6"/>',
+    image: '<rect x="2" y="3" width="16" height="14" rx="2"/><circle cx="7" cy="7" r="1.5"/><path d="m3 15 4-4 3 3 3-5 4 6"/>',
   };
 
   function el(tag, className, text) {
@@ -118,11 +122,16 @@
     const busy = isBusy();
     const chatReady = llmConfigured();
     const designReady = chatReady && ct2Ready();
-    $("send-button").disabled = busy || !chatReady || !$("message-input").value.trim();
-    $("send-button").textContent = ui.sending ? "Sending" : "Send";
+    $("send-button").disabled = busy || ui.readingImages || ui.settingsBusy || !chatReady || (!$("message-input").value.trim() && !ui.pendingImages.length);
+    $("send-button").textContent = ui.readingImages ? "Reading..." : ui.sending ? "Sending" : "Send";
+    $("upload-image").disabled = busy || ui.readingImages || ui.settingsBusy || !chatReady || ui.pendingImages.length >= MAX_IMAGES;
+    $("image-file").disabled = $("upload-image").disabled;
+    $("upload-image").title = !chatReady ? "Connect an AI model in Model & setup to send an image." : "Upload a PNG, JPEG or WebP screenshot, or paste it into your message";
+    $("composer-form").setAttribute("aria-busy", String(busy || ui.readingImages));
+    $("image-attachments").querySelectorAll("button").forEach((button) => { button.disabled = busy; });
     $("new-chat").disabled = busy;
     $("start-chat").disabled = busy || !chatReady;
-    ["start-example", "start-protein", "upload-protein"].forEach((id) => { $(id).disabled = busy || !designReady; $(id).title = !designReady ? "Connect an AI model and add your CT2 files in Model & setup." : ""; });
+    ["start-example", "start-protein", "upload-protein"].forEach((id) => { $(id).disabled = busy || ui.readingImages || !designReady; $(id).title = !designReady ? "Connect an AI model and add your CT2 files in Model & setup." : ""; });
     ["sidebar-host", "composer-host"].forEach((id) => { $(id).disabled = busy || !ct2Ready(); });
     $("open-settings").disabled = busy;
     $("health-open-settings").disabled = busy;
@@ -305,6 +314,17 @@
   }
 
   function renderMessageBody(body, message) {
+    if (message.role === "user" && Array.isArray(message.attachments) && message.attachments.length) {
+      const attachments = el("div", "message-attachments");
+      message.attachments.slice(0, MAX_IMAGES).forEach((attachment) => {
+        if (!attachment || !IMAGE_TYPES.has(attachment.mime_type)) return;
+        const label = el("span", "message-attachment");
+        label.append(icon("image"), document.createTextNode(String(attachment.name || "Screenshot").slice(0, 120)));
+        label.title = "Sent to your model for this turn. Attach it again if you want the model to reread it.";
+        attachments.append(label);
+      });
+      if (attachments.childNodes.length) body.append(attachments);
+    }
     const text = String(message.text || "");
     if (message.role === "user" && text.length > 500) {
       const lines = text.split("\n");
@@ -408,6 +428,7 @@
     const previousHost = ui.state?.host?.name;
     const newConversation = ui.currentConversationId && snapshot.session_id !== ui.currentConversationId;
     if (newConversation) {
+      clearPendingImages();
       ui.selectedRegions.clear(); ui.expandedIssues.clear(); ui.renderSignature = ""; ui.dismissedError = "";
       ui.settings = null; ui.health = null;
       loadSettings(); refreshHealth();
@@ -442,19 +463,23 @@
     } finally { ui.pollActive = false; }
   }
   async function sendMessage(text) {
-    if (isBusy() || !text.trim()) return;
+    if (isBusy() || ui.readingImages || ui.settingsBusy || (!text.trim() && !ui.pendingImages.length)) return;
     if (!llmConfigured()) { openSettings(); return; }
+    const epoch = ui.attachmentEpoch;
     ui.sending = true; ui.dismissedError = ""; setControlStates();
     try {
       const payload = {text: text.trim()};
+      if (ui.pendingImages.length) payload.attachments = ui.pendingImages.map(({name, mime_type, data_base64}) => ({name, mime_type, data_base64}));
       if (ct2Ready()) payload.host_query = ui.preferredHost.name;
       const snapshot = await api("/api/message", {method: "POST", body: JSON.stringify(payload)});
+      if (epoch === ui.attachmentEpoch) clearPendingImages();
       $("message-input").value = ""; autosize();
       acceptSnapshot(snapshot); scrollToBottom(true);
     } catch (error) { showError(error.message); } finally { ui.sending = false; setControlStates(); }
   }
   async function action(name, designId) {
     if (isBusy()) return;
+    if (name === "new_chat") clearPendingImages();
     if ((name === "example" || name === "refine") && (!llmConfigured() || !ct2Ready())) { openSettings(); return; }
     ui.sending = true; ui.dismissedError = ""; setControlStates();
     try {
@@ -488,6 +513,77 @@
   function autosize() {
     const input = $("message-input"); input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 170) + "px";
     setControlStates();
+  }
+  function clearPendingImages() {
+    ui.attachmentEpoch++;
+    for (const reader of ui.imageReaders) { if (reader.readyState === FileReader.LOADING) reader.abort(); }
+    ui.imageReaders.clear();
+    ui.pendingImages = []; ui.readingImages = false;
+    $("image-file").value = "";
+    renderPendingImages();
+  }
+  function renderPendingImages() {
+    const list = $("image-attachments");
+    list.replaceChildren();
+    list.hidden = !ui.pendingImages.length;
+    ui.pendingImages.forEach((attachment) => {
+      const card = el("div", "pending-image");
+      const preview = el("img", "pending-image-preview");
+      preview.src = `data:${attachment.mime_type};base64,${attachment.data_base64}`;
+      preview.alt = "Preview of " + attachment.name;
+      const label = el("span", "pending-image-name", attachment.name);
+      label.title = attachment.name;
+      const remove = el("button", "pending-image-remove", "\u00d7");
+      remove.type = "button"; remove.setAttribute("aria-label", "Remove " + attachment.name);
+      remove.addEventListener("click", () => {
+        if (isBusy()) return;
+        ui.pendingImages = ui.pendingImages.filter((item) => item !== attachment);
+        renderPendingImages(); $("message-input").focus();
+      });
+      card.append(preview, label, remove); list.append(card);
+    });
+    const count = ui.pendingImages.length;
+    $("image-attachment-status").textContent = ui.readingImages ? "Reading screenshots..." : count ? `${count} image${count === 1 ? "" : "s"} ready to send. Images go to your selected model for this turn; its text reply remains in the conversation.` : "";
+    $("image-attachment-status").hidden = !count && !ui.readingImages;
+    setControlStates();
+  }
+  function readImageFile(file, mime) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      ui.imageReaders.add(reader);
+      reader.onload = () => {
+        const result = String(reader.result || "");
+        const comma = result.indexOf(",");
+        const encoded = comma >= 0 ? result.slice(comma + 1) : "";
+        if (!/^data:image\/(?:png|jpeg|webp);base64,/.test(result) || !encoded) reject(new Error("That image could not be read. Try a PNG, JPEG or WebP screenshot."));
+        else resolve({name: String(file.name || `screenshot.${mime === "image/jpeg" ? "jpg" : mime.split("/")[1]}`).split(/[\\/]/).pop().replace(/[\x00-\x1f\x7f]/g, "").slice(0, 120) || "Screenshot", mime_type: mime, data_base64: encoded, size: file.size});
+      };
+      reader.onerror = () => reject(new Error("That image could not be read. Try choosing it again."));
+      reader.onabort = () => reject(new Error("Image attachment cancelled."));
+      reader.onloadend = () => ui.imageReaders.delete(reader);
+      reader.readAsDataURL(file);
+    });
+  }
+  async function addImages(files) {
+    if (isBusy() || ui.settingsBusy) { toast("Let the current request finish before adding a screenshot."); return; }
+    if (ui.readingImages) { toast("Wait for the current screenshots to finish loading."); return; }
+    if (!llmConfigured()) { openSettings(); return; }
+    files = Array.from(files || []);
+    if (!files.length) return;
+    if (files.length + ui.pendingImages.length > MAX_IMAGES) { toast("Attach up to 3 images per message."); return; }
+    if (files.some((file) => !IMAGE_TYPES.has(file.type))) { toast("Choose PNG, JPEG or WebP images. SVG and other file types are not supported."); return; }
+    if (files.some((file) => !file.size || file.size > MAX_IMAGE_BYTES)) { toast("Each image must be nonempty and no larger than 5 MB."); return; }
+    if (files.reduce((total, file) => total + file.size, ui.pendingImages.reduce((total, item) => total + item.size, 0)) > MAX_IMAGE_TOTAL) { toast("Keep the images in one message under 10 MB in total."); return; }
+    const epoch = ui.attachmentEpoch;
+    ui.readingImages = true; renderPendingImages();
+    try {
+      const images = await Promise.all(files.map((file) => readImageFile(file, file.type)));
+      if (epoch !== ui.attachmentEpoch) return;
+      ui.pendingImages.push(...images);
+      toast("Screenshot added. Review your message, then send it.");
+      $("message-input").focus();
+    } catch (error) { if (epoch === ui.attachmentEpoch) toast(error.message); }
+    finally { if (epoch === ui.attachmentEpoch) { ui.readingImages = false; renderPendingImages(); } }
   }
   function renderConnection() {
     const configured = ui.connected && llmConfigured();
@@ -602,6 +698,7 @@
     $("test-settings").textContent = busy ? "Connecting..." : "Test & connect";
     $("settings-form").setAttribute("aria-busy", String(busy));
     if (!busy) updateProviderFields();
+    setControlStates();
   }
   async function loadSettings(autoOpen = false) {
     try {
@@ -653,6 +750,7 @@
     settingsBusy(true);
     try {
       ui.settings = await api("/api/settings/clear", {method: "POST", body: "{}"});
+      clearPendingImages();
       $("api-key-input").value = "";
       fillSettings(); await refreshHealth();
       settingsStatus("Disconnected. The saved API key has been cleared from this session.");
@@ -686,6 +784,12 @@
 
   $("composer-form").addEventListener("submit", (event) => { event.preventDefault(); sendMessage($("message-input").value); });
   $("message-input").addEventListener("input", autosize);
+  $("message-input").addEventListener("paste", (event) => {
+    const images = Array.from(event.clipboardData?.items || []).filter((item) => item.kind === "file" && item.type.startsWith("image/"));
+    if (!images.length) return;
+    event.preventDefault();
+    addImages(images.map((item) => item.getAsFile()).filter(Boolean));
+  });
   $("message-input").addEventListener("keydown", (event) => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); sendMessage(event.currentTarget.value); }
   });
@@ -697,6 +801,11 @@
   $("start-example").addEventListener("click", () => action("example"));
   $("start-chat").addEventListener("click", () => sendMessage("Hi! Can you help me think through codon optimization and potential synthesis concerns?"));
   $("upload-protein").addEventListener("click", () => $("protein-file").click());
+  $("upload-image").addEventListener("click", () => $("image-file").click());
+  $("image-file").addEventListener("change", (event) => {
+    const files = Array.from(event.target.files || []); event.target.value = "";
+    addImages(files);
+  });
   $("protein-file").addEventListener("change", async (event) => {
     const file = event.target.files?.[0]; event.target.value = "";
     if (!file) return;

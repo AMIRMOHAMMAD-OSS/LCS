@@ -1,4 +1,5 @@
 """Application-flow tests with clearly simulated model dependencies."""
+import base64
 import json
 from pathlib import Path
 import tempfile
@@ -53,6 +54,47 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.engine.refinement_count, 1)
         self.assertEqual(len(result["designs"]), 2)
         self.assertTrue((self.service.output_root / result["design"]["report_id"] / "conversation.json").is_file())
+
+    def test_image_only_chat_keeps_metadata_but_no_image_bytes_in_session_or_logs(self):
+        image = {"name": "warning.png", "mime_type": "image/png",
+                 "data_base64": base64.b64encode(b"\x89PNG\r\n\x1a\nPRIVATE-IMAGE-BYTES").decode("ascii")}
+        seen = []
+        def image_transport(payload, timeout):
+            seen.append(payload)
+            return {"done": True, "message": {"content": json.dumps({"action": "chat",
+                "reply": "The visible warning needs a clearer coordinate label.", "protein": "", "host_query": ""})}}
+        self.service.conversation = ConversationModel(transport=image_transport)
+        queued = self.service.submit(self.sid, {"attachments": [image]})
+        self.assertEqual(queued["messages"][-1]["attachments"][0]["name"], "warning.png")
+        self.assertNotIn("data_base64", json.dumps(queued))
+        result = self.wait_done()
+        self.assertEqual(seen[0]["messages"][-1]["attachments"], [image])
+        self.assertEqual(self.engine.generation_count, 0)
+        self.assertEqual(self.engine.refinement_count, 0)
+        self.assertNotIn(image["data_base64"], json.dumps(self.service.sessions))
+        self.assertNotIn("data_base64", json.dumps(self.service.conversation.events))
+        files = list(self.service.output_root.rglob("*.json"))
+        self.assertTrue(files)
+        for path in files:
+            self.assertNotIn(image["data_base64"], path.read_text(encoding="utf-8"))
+        self.assertEqual(result["messages"][0]["attachments"][0]["size_bytes"], 27)
+
+    def test_image_validation_precedes_queueing_and_connection_is_required(self):
+        with self.assertRaises(ValueError):
+            self.service.submit(self.sid, {"text": "Read this", "attachments": [{"name": "bad.png"}]})
+        self.assertFalse(self.service.snapshot(self.sid)["busy"])
+        self.assertEqual(self.service.snapshot(self.sid)["messages"], [])
+        self.service.conversation = None
+        image = {"name": "warning.png", "mime_type": "image/png", "data_base64": "iVBORw0KGgo="}
+        with self.assertRaisesRegex(ValueError, "Connect a model"):
+            self.service.submit(self.sid, {"attachments": [image]})
+        self.assertEqual(self.service.snapshot(self.sid)["messages"], [])
+
+    def test_images_cannot_be_submitted_with_a_forced_design_action(self):
+        image = {"name": "warning.png", "mime_type": "image/png", "data_base64": "iVBORw0KGgo="}
+        with self.assertRaisesRegex(ValueError, "chat message"):
+            self.service.submit(self.sid, {"attachments": [image]}, action="example")
+        self.assertEqual(self.engine.generation_count, 0)
 
     def test_example_respects_selected_host(self):
         self.service.submit(self.sid, {"host_query": "Saccharomyces cerevisiae"}, action="example")

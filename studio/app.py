@@ -25,9 +25,10 @@ import zipfile
 from conversation import ConversationModel, extract_protein
 from engine import Engine, validate_protein
 import ct2_core as core
+from images import IMAGE_ONLY_PROMPT, MAX_CHAT_BODY_BYTES, attachment_metadata, normalize_attachments
 from providers import ProviderConfig, ProviderError, ProviderTransport, provider_catalog, test_connection
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 DEFAULT_HOST = {"name": "Escherichia coli str. K-12 substr. MG1655", "id": 7917}
 EGFP = "MVSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTTGKLPVPWPTLVTTLTYGVQCFSRYPDHMKQHDFFKSAMPEGYVQERTIFFKDDGNYKTRAEVKFEGDTLVNRIELKGIDFKEDGNILGHKLEYNYNSHNVYIMADKQKNGIKVNFKIRHNIEDGSVQLADHYQQNTPIGDGPVLLPDNHYLSTQSALSKDPNEKRDHMVLLEFVTAAGITLGMDELYK"
 ISSUE_NAMES = {"homopolymer": "long runs of one nucleotide", "direct_repeat": "repeated DNA segments",
@@ -143,15 +144,20 @@ class Service:
             data["job"]["elapsed_seconds"] = round(time.monotonic() - started, 1)
         return data
 
-    def _message(self, session, role, text, design_id=None):
+    def _message(self, session, role, text, design_id=None, attachments=None):
         message = {"id": uuid.uuid4().hex, "role": role, "text": str(text), "created_at": now()}
         if design_id:
             message["design_id"] = design_id
+        if attachments:
+            message["attachments"] = attachment_metadata(attachments)
         session["messages"].append(message)
 
     def submit(self, sid, payload, action=None):
         if not isinstance(payload, dict):
             raise ValueError("Send a JSON object.")
+        attachments = normalize_attachments(payload.get("attachments"))
+        if attachments and action is not None:
+            raise ValueError("Send screenshots in a chat message, not with a design action.")
         with self.lock:
             s = self.sessions[sid]
             if s["busy"] or sid in self.configuring:
@@ -172,17 +178,19 @@ class Service:
                 raise ValueError("Unknown action.")
             else:
                 text = payload.get("text", "")
+                if isinstance(text, str) and not text.strip() and attachments:
+                    text = IMAGE_ONLY_PROMPT
             if not isinstance(text, str) or not text.strip() or len(text) > 16000:
                 raise ValueError("Enter a message of between 1 and 16,000 characters.")
             host_query = payload.get("host_query", "")
             if not isinstance(host_query, str) or len(host_query) > 200:
                 raise ValueError("The expression host name is too long.")
-            self._message(s, "user", text.strip())
+            self._message(s, "user", text.strip(), attachments=attachments)
             s.update(busy=True, error=None, job={"id": uuid.uuid4().hex, "phase": "queued",
                      "label": "Preparing the conversation" if self.warming else "Waiting for the model",
                      "detail": "The local model may need a few minutes to load." if self.warming else "",
                      "started_at": now(), "_monotonic": time.monotonic()})
-            self.tasks.put((sid, text.strip(), host_query, action))
+            self.tasks.put((sid, text.strip(), host_query, action, attachments))
             return self.snapshot(sid)
 
     def _progress(self, sid, event):
@@ -197,9 +205,9 @@ class Service:
 
     def _work(self):
         while True:
-            sid, text, host_query, action = self.tasks.get()
+            sid, text, host_query, action, attachments = self.tasks.get()
             try:
-                self._turn(sid, text, host_query, action)
+                self._turn(sid, text, host_query, action, attachments)
             except Exception as exc:
                 detail = str(exc) or type(exc).__name__
                 with self.lock:
@@ -209,6 +217,7 @@ class Service:
                     self._message(s, "assistant", "I couldn't complete that step. " + detail +
                                   "\n\n" + recovery + "You can retry once the issue is resolved.")
             finally:
+                attachments.clear()
                 with self.lock:
                     s = self.sessions[sid]
                     saved = copy.deepcopy(s)
@@ -236,7 +245,7 @@ class Service:
                     if self.engine.health()["ct2"]["ready"] else ["chat"],
                 "ct2_available": self.engine.health()["ct2"]["ready"]}
 
-    def _turn(self, sid, text, host_query, forced_action):
+    def _turn(self, sid, text, host_query, forced_action, attachments=None):
         progress = lambda event: self._progress(sid, event)
         with self.lock:
             s = self.sessions[sid]
@@ -260,8 +269,11 @@ class Service:
             progress({"phase": "chat", "label": "Your model is reading your message", "detail": ""})
             event_start = len(getattr(conversation, "events", []))
             try:
-                decision = conversation.respond(copy.deepcopy(s["messages"]), self._state_for_model(s), progress)
+                kwargs = {"attachments": attachments} if attachments else {}
+                decision = conversation.respond(copy.deepcopy(s["messages"]), self._state_for_model(s), progress, **kwargs)
             finally:
+                if attachments:
+                    attachments.clear()
                 events = getattr(conversation, "events", [])[event_start:]
                 if events:
                     atomic_json(self.output_root / "sessions" / (sid + "_" + s["job"]["id"] + "_model_turn.json"), events)
@@ -508,14 +520,15 @@ class Handler(BaseHTTPRequestHandler):
             self._send({"error": "This demo accepts local, same-origin requests only."}, 403)
             return
         try:
+            path = urlparse(self.path).path
             count = int(self.headers.get("Content-Length", "0"))
-            if not 0 < count <= 70000 or "application/json" not in self.headers.get("Content-Type", ""):
-                raise ValueError("Send a JSON message of at most 70 KB.")
+            limit = MAX_CHAT_BODY_BYTES if path == "/api/message" else 70000
+            if not 0 < count <= limit or "application/json" not in self.headers.get("Content-Type", ""):
+                raise ValueError("The screenshot chat request exceeds its size limit." if path == "/api/message" else "Send a JSON message of at most 70 KB.")
             payload = json.loads(self.rfile.read(count).decode("utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError("Send a JSON object.")
             sid = self._session()
-            path = urlparse(self.path).path
             if path == "/api/message":
                 result = self.server.service.submit(sid, payload)
             elif path == "/api/action":

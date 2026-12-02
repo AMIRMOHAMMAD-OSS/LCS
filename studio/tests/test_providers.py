@@ -1,12 +1,15 @@
 """Offline provider tests: request contracts, user-key isolation and failures."""
+import base64
 import io
 import json
 from pathlib import Path
+import struct
 import sys
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from providers import ProviderConfig, ProviderError, ProviderTransport, provider_catalog, test_connection, _NoRedirect
@@ -19,6 +22,21 @@ SCHEMA = {"type": "object", "additionalProperties": False,
 PAYLOAD = {"model": "old-local-model", "messages": [{"role": "system", "content": "Be helpful."},
            {"role": "user", "content": "Return JSON."}], "format": SCHEMA,
            "options": {"num_predict": 512}, "stream": False, "think": False}
+
+
+def screenshot(name="twist-report.png", pixel=b"\x00\x00\x00\xff"):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    raw = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(b"\x00" + pixel)) + chunk(b"IEND", b""))
+    return {"name": name, "mime_type": "image/png", "data_base64": base64.b64encode(raw).decode("ascii")}
+
+
+def image_payload(*attachments, text="Explain these Twist warnings."):
+    payload = json.loads(json.dumps(PAYLOAD))
+    payload["messages"].insert(1, {"role": "assistant", "content": "Please send the screenshot."})
+    payload["messages"][-1].update(content=text, attachments=list(attachments or [screenshot()]))
+    return payload
 
 
 def cfg(provider="openai", **kwargs):
@@ -144,6 +162,137 @@ class ProviderTransportTest(unittest.TestCase):
         request = opener.calls[0][0]
         self.assertEqual(request.full_url, "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
         self.assertIn("max_tokens", json.loads(request.data))
+
+    def test_openai_gemini_and_compatible_images_preserve_text_and_roles(self):
+        pictures = [screenshot(), screenshot("twist-second.png", b"\xff\x00\x00\xff")]
+        payload = image_payload(*pictures)
+        original = json.loads(json.dumps(payload))
+        for provider in ("openai", "gemini", "compatible"):
+            with self.subTest(provider=provider):
+                opener = Opener(completion())
+                ProviderTransport(cfg(provider), opener=opener)(payload)
+                body = json.loads(opener.calls[0][0].data)
+                self.assertEqual([message["role"] for message in body["messages"]], ["system", "system", "assistant", "user"])
+                self.assertTrue(all(isinstance(message["content"], str) for message in body["messages"][:-1]))
+                self.assertEqual(body["messages"][-1]["content"], [
+                    {"type": "text", "text": "Explain these Twist warnings."},
+                    *[{"type": "image_url", "image_url": {"url": "data:image/png;base64," + picture["data_base64"]}}
+                      for picture in pictures],
+                ])
+                self.assertNotIn("attachments", json.dumps(body))
+                self.assertNotIn("twist-report.png", json.dumps(body))
+                self.assertNotIn(KEY, json.dumps(body))
+                self.assertEqual(payload, original)
+
+    def test_claude_images_use_base64_source_blocks(self):
+        picture = screenshot()
+        opener = Opener({"stop_reason": "tool_use", "content": [{"type": "tool_use", "name": "ct2_response", "input": {"status": "ok"}}]})
+        ProviderTransport(cfg("anthropic"), opener=opener)(image_payload(picture))
+        body = json.loads(opener.calls[0][0].data)
+        self.assertEqual([message["role"] for message in body["messages"]], ["assistant", "user"])
+        self.assertEqual(body["messages"][-1]["content"], [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": picture["data_base64"]}},
+            {"type": "text", "text": "Explain these Twist warnings."},
+        ])
+        self.assertIsInstance(body["system"], str)
+        self.assertNotIn(picture["data_base64"], body["system"])
+        self.assertEqual(body["tool_choice"], {"type": "tool", "name": "ct2_response"})
+
+    def test_ollama_images_use_base64_array_with_string_content(self):
+        picture = screenshot()
+        opener = Opener({"done": True, "message": {"content": '{"status":"ok"}'}})
+        ProviderTransport(cfg("ollama", api_key=""), opener=opener)(image_payload(picture))
+        body = json.loads(opener.calls[0][0].data)
+        self.assertEqual(body["messages"][-1], {"role": "user", "content": "Explain these Twist warnings.",
+                                               "images": [picture["data_base64"]]})
+        self.assertTrue(all("images" not in message for message in body["messages"][:-1]))
+
+    def test_image_only_messages_do_not_add_empty_text_blocks(self):
+        for provider in ("openai", "gemini", "compatible", "anthropic", "ollama"):
+            with self.subTest(provider=provider):
+                _, body, _ = ProviderTransport(cfg(provider))._request_spec(image_payload(text=""))
+                message = body["messages"][-1]
+                if provider == "ollama":
+                    self.assertEqual(message["content"], "")
+                    self.assertEqual(len(message["images"]), 1)
+                else:
+                    self.assertEqual(len(message["content"]), 1)
+                    self.assertIn(message["content"][0]["type"], {"image", "image_url"})
+
+    def test_empty_attachments_leave_text_only_requests_unchanged(self):
+        for provider in ("openai", "gemini", "compatible", "anthropic", "ollama"):
+            transport = ProviderTransport(cfg(provider))
+            expected = transport._request_spec(PAYLOAD)
+            for attachments in (None, []):
+                with self.subTest(provider=provider, attachments=attachments):
+                    payload = json.loads(json.dumps(PAYLOAD))
+                    payload["messages"][-1]["attachments"] = attachments
+                    self.assertEqual(transport._request_spec(payload), expected)
+
+    def test_images_are_revalidated_and_rejected_before_provider_request(self):
+        invalid = ["not-a-list", {}, [None], [dict(screenshot(), mime_type="image/svg+xml")],
+                   [dict(screenshot(), data_base64="data:image/png;base64," + screenshot()["data_base64"])],
+                   [dict(screenshot(), data_base64=KEY)],
+                   [dict(screenshot(), data_base64=base64.b64encode(b"not an image").decode())],
+                   [screenshot()] * 4]
+        for attachments in invalid:
+            with self.subTest(kind=type(attachments).__name__):
+                payload = image_payload()
+                payload["messages"][-1]["attachments"] = attachments
+                opener = Opener(completion())
+                with self.assertRaises(ProviderError) as caught:
+                    ProviderTransport(cfg(), opener=opener)(payload)
+                self.assertEqual(opener.calls, [])
+                self.assertNotIn(KEY, str(caught.exception))
+                self.assertNotIn(screenshot()["data_base64"], str(caught.exception))
+        for role in ("system", "assistant"):
+            payload = image_payload()
+            payload["messages"][-1]["role"] = role
+            with self.subTest(role=role), self.assertRaisesRegex(ProviderError, "only on user messages"):
+                ProviderTransport(cfg())._request_spec(payload)
+
+    def test_image_limits_apply_to_whole_request(self):
+        payload = image_payload(screenshot(), screenshot())
+        payload["messages"].append({"role": "user", "content": "More", "attachments": [screenshot(), screenshot()]})
+        with self.assertRaisesRegex(ProviderError, "one request"):
+            ProviderTransport(cfg())._request_spec(payload)
+        payload = image_payload()
+        payload["messages"].append({"role": "user", "content": "More", "attachments": [screenshot()]})
+        size = len(base64.b64decode(screenshot()["data_base64"]))
+        with patch("images.MAX_TOTAL_BYTES", size + 1), self.assertRaisesRegex(ProviderError, "one request"):
+            ProviderTransport(cfg())._request_spec(payload)
+
+    def test_image_http_errors_never_expose_reflected_image_data(self):
+        picture = screenshot()
+        for code in (400, 503):
+            with self.subTest(code=code):
+                raw = json.dumps({"error": {"message": picture["name"] + " " + picture["data_base64"] + " " + KEY}}).encode()
+                stream = ErrorBody(raw)
+                error = HTTPError("https://example.test/" + KEY, code, KEY, {}, stream)
+                transport = ProviderTransport(cfg("gemini"), opener=Opener(error=error))
+                with self.assertRaises(ProviderError) as caught:
+                    transport(image_payload(picture))
+                message = str(caught.exception)
+                for hidden in (KEY, picture["name"], picture["data_base64"], picture["data_base64"][:24]):
+                    self.assertNotIn(hidden, message)
+                    self.assertNotIn(hidden, repr(transport))
+                self.assertTrue(stream.closed)
+                if code == 400:
+                    self.assertIn("supports image input", message)
+                    self.assertIn("paste the report text", message)
+                else:
+                    self.assertIn("temporarily unavailable", message)
+
+    def test_echoed_image_payload_and_key_are_redacted_from_responses(self):
+        picture = screenshot()
+        encoded_image = "".join("\\u%04x" % ord(char) for char in picture["data_base64"])
+        for value in (picture["data_base64"], encoded_image):
+            with self.subTest(escaped=value != picture["data_base64"]):
+                content = '{"reply":"' + value + '","secret":"' + KEY + '"}'
+                transport = ProviderTransport(cfg(), opener=Opener(completion(content)))
+                result = transport(image_payload(picture))
+                self.assertEqual(json.loads(result["message"]["content"]), {"reply": "[redacted]", "secret": "[redacted]"})
+                self.assertNotIn(picture["data_base64"], repr(transport))
 
     def test_compatible_modes(self):
         for mode in ("json_schema", "json_object", "text"):

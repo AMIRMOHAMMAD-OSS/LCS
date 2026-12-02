@@ -1,13 +1,17 @@
 """Conversation tests use injected model responses. No live Ollama calls."""
+import base64
+import io
 import json
 from pathlib import Path
 import sys
 import threading
 import time
 import unittest
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from conversation import ConversationError, ConversationModel, extract_protein, refinement_authorized
+from images import IMAGE_ONLY_PROMPT
 
 
 PROTEIN = "MVSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEG"
@@ -41,6 +45,58 @@ class ProteinExtractionTest(unittest.TestCase):
 
 
 class ConversationTest(unittest.TestCase):
+    def image(self, data=b"\x89PNG\r\n\x1a\nTEST-IMAGE"):
+        return {"name": "warning.png", "mime_type": "image/png", "data_base64": base64.b64encode(data).decode("ascii")}
+
+    def test_images_reach_only_current_user_request_and_are_not_logged(self):
+        image = self.image(b"\x89PNG\r\n\x1a\n" + b"IMAGE" * 4000)
+        seen = []
+        model = ConversationModel(transport=lambda payload, timeout: seen.append(payload) or answer())
+        model.respond([{"role": "user", "text": "Earlier screenshot", "attachments": [{"name": "old.png"}]},
+                       {"role": "assistant", "text": "Earlier interpretation."},
+                       {"role": "user", "text": "What warning is visible?"}], {}, attachments=[image])
+        self.assertEqual(seen[0]["messages"][-1]["attachments"], [image])
+        self.assertFalse(any("attachments" in item for item in seen[0]["messages"][:-1]))
+        self.assertIn("never guess text, offsets or vendor", seen[0]["messages"][0]["content"])
+        logged = json.dumps(model.events)
+        self.assertNotIn(image["data_base64"], logged)
+        self.assertNotIn("data_base64", logged)
+        self.assertEqual(model.events[0]["request"]["messages"][-1]["attachments"][0]["size_bytes"], 20008)
+
+    def test_image_only_prompt_allows_chat_but_never_an_action(self):
+        seen = []
+        model = ConversationModel(transport=lambda payload, timeout: seen.append(payload) or answer())
+        self.assertEqual(model.respond([{"role": "user", "text": ""}], STATE, attachments=[self.image()])["action"], "chat")
+        self.assertEqual(seen[0]["messages"][-1]["content"], IMAGE_ONLY_PROMPT)
+        for action in ("generate", "refine", "review", "attach_feedback"):
+            model = ConversationModel(transport=lambda payload, timeout: answer(action))
+            with self.subTest(action=action), self.assertRaises(ConversationError):
+                model.respond([{"role": "user", "text": ""}], STATE, attachments=[self.image()])
+            self.assertEqual(len(model.events), 1)
+
+    def test_explicit_refinement_still_uses_existing_intent_gate_with_an_image(self):
+        model = ConversationModel(transport=lambda payload, timeout: answer("refine"))
+        result = model.respond([{"role": "user", "text": "Please refine this DNA."}], STATE, attachments=[self.image()])
+        self.assertEqual(result["action"], "refine")
+
+    def test_echoed_image_data_is_removed_from_reply_and_response_events(self):
+        image = self.image()
+        model = ConversationModel(transport=lambda payload, timeout: answer(reply="Visible data: " + image["data_base64"]))
+        result = model.respond([{"role": "user", "text": "Read this screenshot."}], {}, attachments=[image])
+        self.assertIn("[image data omitted]", result["reply"])
+        self.assertNotIn(image["data_base64"], json.dumps(model.events))
+
+    def test_image_http_error_never_logs_a_truncated_response_body(self):
+        image = self.image(b"\x89PNG\r\n\x1a\n" + b"PRIVATE-SCREENSHOT" * 1000)
+        def fail(payload, timeout):
+            raise HTTPError("http://localhost/model", 503, "Unavailable", {},
+                            io.BytesIO(image["data_base64"][:4096].encode("ascii")))
+        model = ConversationModel(transport=fail)
+        with self.assertRaisesRegex(ConversationError, "HTTP 503"):
+            model.respond([{"role": "user", "text": "Read this screenshot."}], {}, attachments=[image])
+        self.assertNotIn(image["data_base64"][:100], json.dumps(model.events))
+        self.assertEqual(model.events[0]["error"]["body"], "Response body omitted for an image request.")
+
     def test_normal_chat_and_actual_metrics(self):
         model = ConversationModel(transport=lambda p, t: answer())
         result = model.respond([{"role": "user", "text": "Hello"}], {})
