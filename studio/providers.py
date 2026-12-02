@@ -1,0 +1,303 @@
+"""User-owned model connections for CT2 Studio, using only Python's standard library.
+
+API keys live in ProviderConfig objects held in memory. public() is the only
+representation intended for UI responses or provenance. The callable transport
+adapts the existing CT2 conversation and repair protocol without changing the
+validators which decide whether a model action is allowed.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import ipaddress
+import json
+import math
+import re
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit, urlunsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+
+class ProviderError(RuntimeError):
+    """A safe, user-facing provider failure, without credentials or raw bodies."""
+
+
+_CATALOG = (
+    {"id": "openai", "label": "OpenAI", "base_url": "https://api.openai.com/v1",
+     "requires_key": True, "key_url": "https://platform.openai.com/api-keys",
+     "default_model": "", "structured_output": "json_schema"},
+    {"id": "gemini", "label": "Google Gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+     "requires_key": True, "key_url": "https://aistudio.google.com/apikey",
+     "default_model": "", "structured_output": "json_schema"},
+    {"id": "anthropic", "label": "Anthropic Claude", "base_url": "https://api.anthropic.com/v1",
+     "requires_key": True, "key_url": "https://console.anthropic.com/settings/keys",
+     "default_model": "", "structured_output": "json_schema"},
+    {"id": "compatible", "label": "OpenAI-compatible API", "base_url": "",
+     "requires_key": False, "key_url": "", "default_model": "", "structured_output": "json_object"},
+    {"id": "ollama", "label": "Local Ollama", "base_url": "http://127.0.0.1:11434",
+     "requires_key": False, "key_url": "https://ollama.com/", "default_model": "", "structured_output": "json_schema"},
+)
+_PROVIDERS = {item["id"]: item for item in _CATALOG}
+_MODES = {"json_schema", "json_object", "text"}
+
+
+def provider_catalog():
+    return [dict(item) for item in _CATALOG]
+
+
+def _base_url(value):
+    if not isinstance(value, str) or not value.strip() or len(value) > 2048:
+        raise ValueError("Enter the provider's API base URL.")
+    value = value.strip().rstrip("/")
+    if any(ord(c) < 33 or ord(c) == 127 for c in value) or "\\" in value:
+        raise ValueError("The API base URL contains invalid characters.")
+    try:
+        parts = urlsplit(value)
+        hostname, port = parts.hostname, parts.port
+    except ValueError:
+        raise ValueError("The API base URL is invalid.") from None
+    if not hostname or parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+        raise ValueError("Use a base URL without a username, password, query string or fragment.")
+    if parts.scheme not in {"http", "https"} or (port is not None and not 1 <= port <= 65535):
+        raise ValueError("Use an HTTPS API base URL, or HTTP for a local model.")
+    try:
+        local = ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        local = hostname.lower() == "localhost"
+    if parts.scheme == "http" and not local:
+        raise ValueError("Remote model endpoints require HTTPS. HTTP is allowed only on localhost.")
+    if re.search(r"/(?:chat/completions|messages|api/chat)$", parts.path):
+        raise ValueError("Enter the API base URL, without /chat/completions, /messages or /api/chat.")
+    return urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), "", ""))
+
+
+@dataclass(frozen=True)
+class ProviderConfig:
+    provider: str
+    model: str
+    base_url: str
+    structured_output: str = "json_schema"
+    api_key: str = field(default="", repr=False, compare=False)
+    max_output_tokens: int = 4096
+
+    @classmethod
+    def from_payload(cls, payload):
+        if not isinstance(payload, dict):
+            raise ValueError("Send a model connection object.")
+        provider = payload.get("provider", "openai")
+        if not isinstance(provider, str) or provider not in _PROVIDERS:
+            raise ValueError("Choose a supported model provider.")
+        meta = _PROVIDERS[provider]
+        model = payload.get("model", "")
+        if not isinstance(model, str) or not model.strip() or len(model) > 200 or any(ord(c) < 32 for c in model):
+            raise ValueError("Enter a model ID available in your provider account.")
+        model = model.strip()
+        key = payload.get("api_key", "")
+        if not isinstance(key, str) or len(key) > 4096 or any(ord(c) < 32 or ord(c) > 126 for c in key):
+            raise ValueError("The API key is invalid.")
+        key = key.strip()
+        if meta["requires_key"] and not key:
+            raise ValueError("Enter your API key for this provider.")
+        requested_url = payload.get("base_url", "")
+        if requested_url is None:
+            requested_url = ""
+        if not isinstance(requested_url, str):
+            raise ValueError("The API base URL must be text.")
+        base = _base_url(requested_url or meta["base_url"])
+        if provider not in {"compatible", "ollama"} and base != meta["base_url"]:
+            raise ValueError("This provider uses its official API address. Choose OpenAI-compatible API for a custom address.")
+        mode = payload.get("structured_output", meta["structured_output"])
+        if not isinstance(mode, str) or mode not in _MODES:
+            raise ValueError("Choose JSON schema, JSON object or prompted JSON mode.")
+        maximum = payload.get("max_output_tokens", 4096)
+        if type(maximum) is not int or not 256 <= maximum <= 16384:
+            raise ValueError("The output token limit must be an integer from 256 to 16384.")
+        if key and (key in model or key in base):
+            raise ValueError("Enter the API key only in the API-key field.")
+        return cls(provider, model, base, mode, key, maximum)
+
+    def public(self):
+        return {"provider": self.provider, "model": self.model, "base_url": self.base_url,
+                "structured_output": self.structured_output, "configured": True,
+                "max_output_tokens": self.max_output_tokens}
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ProviderError("The model endpoint redirected the request. Check the API base URL; no credentials were forwarded.")
+
+
+def _redact(value, secret):
+    if not secret:
+        return value
+    if isinstance(value, str):
+        return value.replace(secret, "[redacted]")
+    if isinstance(value, dict):
+        return {_redact(k, secret): _redact(v, secret) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact(v, secret) for v in value]
+    return value
+
+
+def _json_text(content, secret):
+    if not isinstance(content, str) or not content.strip():
+        raise ProviderError("The model returned no text. Choose a text model that supports JSON responses.")
+    content = content.strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*\n?(.*?)\n?```", content, flags=re.DOTALL | re.IGNORECASE)
+    if fenced:
+        content = fenced.group(1).strip()
+    # Redact decoded JSON too, so escaped versions of the key cannot reach logs.
+    try:
+        decoded = json.loads(content)
+    except (ValueError, TypeError):
+        return _redact(content, secret)
+    return json.dumps(_redact(decoded, secret), ensure_ascii=False, allow_nan=False)
+
+
+class ProviderTransport:
+    def __init__(self, config, *, opener=None):
+        if not isinstance(config, ProviderConfig):
+            raise TypeError("A validated ProviderConfig is required.")
+        self.config = config
+        self.opener = opener or build_opener(ProxyHandler({}), _NoRedirect())
+
+    def __repr__(self):
+        return f"ProviderTransport(provider={self.config.provider!r}, model={self.config.model!r})"
+
+    def _request_spec(self, payload):
+        cfg = self.config
+        if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
+            raise ProviderError("The model request is invalid.")
+        messages = []
+        for item in payload["messages"]:
+            if not isinstance(item, dict) or item.get("role") not in {"system", "user", "assistant"} or not isinstance(item.get("content"), str):
+                raise ProviderError("The model request contains an invalid message.")
+            messages.append({"role": item["role"], "content": item["content"]})
+        schema = payload.get("format")
+        schema = schema if isinstance(schema, dict) else None
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        # Explicit JSON instructions make the text/JSON-object compatibility modes useful.
+        if schema:
+            messages.insert(0, {"role": "system", "content": "Return only a JSON object matching this schema. Do not include markdown: " + json.dumps(schema, separators=(",", ":"))})
+        if cfg.provider == "ollama":
+            body = {"model": cfg.model, "messages": messages, "stream": False,
+                    "options": {"num_predict": cfg.max_output_tokens}, "keep_alive": "5m"}
+            if cfg.structured_output == "json_schema" and schema:
+                body["format"] = schema
+            elif cfg.structured_output == "json_object":
+                body["format"] = "json"
+            if cfg.api_key:
+                headers["Authorization"] = "Bearer " + cfg.api_key
+            return cfg.base_url + "/api/chat", body, headers
+        if cfg.provider == "anthropic":
+            body = {"model": cfg.model, "max_tokens": cfg.max_output_tokens,
+                    "messages": [m for m in messages if m["role"] != "system"]}
+            system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+            if system:
+                body["system"] = system
+            if cfg.structured_output == "json_schema" and schema:
+                body["tools"] = [{"name": "ct2_response", "description": "Return the requested CT2 Studio JSON response.", "input_schema": schema}]
+                body["tool_choice"] = {"type": "tool", "name": "ct2_response"}
+            headers.update({"x-api-key": cfg.api_key, "anthropic-version": "2023-06-01"})
+            return cfg.base_url + "/messages", body, headers
+        body = {"model": cfg.model, "messages": messages, "stream": False}
+        body["max_completion_tokens" if cfg.provider == "openai" else "max_tokens"] = cfg.max_output_tokens
+        if cfg.provider == "openai":
+            body["store"] = False
+        if cfg.structured_output == "json_schema" and schema:
+            body["response_format"] = {"type": "json_schema", "json_schema": {
+                "name": "ct2_response", "strict": True, "schema": schema}}
+        elif cfg.structured_output == "json_object":
+            body["response_format"] = {"type": "json_object"}
+        if cfg.api_key:
+            headers["Authorization"] = "Bearer " + cfg.api_key
+        return cfg.base_url + "/chat/completions", body, headers
+
+    def __call__(self, payload, timeout=120):
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 1800:
+            raise ValueError("Choose a finite request timeout of at most 1800 seconds.")
+        url, body, headers = self._request_spec(payload)
+        request = Request(url, data=json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8"), headers=headers, method="POST")
+        try:
+            with self.opener.open(request, timeout=timeout) as response:
+                raw = response.read(2_000_001)
+            if len(raw) > 2_000_000:
+                raise ProviderError("The model response exceeded the size limit.")
+            data = json.loads(raw.decode("utf-8"))
+        except HTTPError as exc:
+            code = exc.code
+            exc.close()
+            advice = {
+                400: "Check the model ID and output mode. Some models need JSON-object or prompted JSON mode.",
+                401: "Check your API key.", 403: "Check account access, permissions and regional availability.",
+                404: "Check the model ID and API base URL.",
+                429: "Your provider's quota or rate limit was reached. Check API billing or retry later.",
+            }.get(code, "The provider could not complete the request. Retry later or check its status.")
+            raise ProviderError(f"Model provider returned HTTP {code}. {advice}") from None
+        except (URLError, OSError, TimeoutError):
+            raise ProviderError("Could not reach the model provider. Check the connection, API address and local model server.") from None
+        except (ValueError, UnicodeError):
+            raise ProviderError("The model provider returned an unreadable response. Check the API address and model compatibility.") from None
+        return self._normalize(data)
+
+    def _normalize(self, data):
+        if not isinstance(data, dict) or data.get("error"):
+            raise ProviderError("The model provider returned an error or invalid response.")
+        cfg = self.config
+        counts = {}
+        if cfg.provider == "ollama":
+            if data.get("done") is not True or data.get("done_reason") == "length":
+                raise ProviderError("The model response was incomplete. Increase the output token limit or choose another model.")
+            content = data.get("message", {}).get("content") if isinstance(data.get("message"), dict) else None
+            for key in ("load_duration", "prompt_eval_duration", "eval_duration", "total_duration", "prompt_eval_count", "eval_count"):
+                if type(data.get(key)) is int and data[key] >= 0:
+                    counts[key] = data[key]
+        elif cfg.provider == "anthropic":
+            if data.get("stop_reason") not in {"end_turn", "tool_use", "stop_sequence"}:
+                raise ProviderError("The model response was refused or incomplete. Increase the output token limit or choose another model.")
+            blocks = data.get("content")
+            if not isinstance(blocks, list):
+                raise ProviderError("The model returned no response content.")
+            calls = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
+            if calls:
+                if len(calls) != 1 or calls[0].get("name") != "ct2_response" or not isinstance(calls[0].get("input"), dict):
+                    raise ProviderError("The model returned an unsupported tool response.")
+                content = json.dumps(_redact(calls[0]["input"], cfg.api_key), ensure_ascii=False)
+            else:
+                content = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
+            usage = data.get("usage", {})
+            if isinstance(usage, dict):
+                for source, target in (("input_tokens", "prompt_eval_count"), ("output_tokens", "eval_count")):
+                    if type(usage.get(source)) is int and usage[source] >= 0:
+                        counts[target] = usage[source]
+        else:
+            choices = data.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                raise ProviderError("The model returned no completion. Choose a compatible text model.")
+            choice = choices[0]
+            message = choice.get("message")
+            if not isinstance(message, dict):
+                raise ProviderError("The model returned an invalid completion.")
+            if message.get("refusal") or choice.get("finish_reason") == "content_filter":
+                raise ProviderError("The model provider declined this request.")
+            if choice.get("finish_reason") != "stop":
+                raise ProviderError("The model response was incomplete. Increase the output token limit or choose another model.")
+            content = message.get("content")
+            usage = data.get("usage", {})
+            if isinstance(usage, dict):
+                for source, target in (("prompt_tokens", "prompt_eval_count"), ("completion_tokens", "eval_count")):
+                    if type(usage.get(source)) is int and usage[source] >= 0:
+                        counts[target] = usage[source]
+        return {"done": True, "message": {"role": "assistant", "content": _json_text(content, cfg.api_key)}, **counts}
+
+
+def test_connection(config):
+    """Make one explicit, billable test request; never run automatically on save."""
+    schema = {"type": "object", "additionalProperties": False,
+              "properties": {"status": {"type": "string", "enum": ["ok"]}}, "required": ["status"]}
+    result = ProviderTransport(config)({"messages": [{"role": "user", "content": 'Return the JSON object {"status":"ok"}.'}], "format": schema}, 120)
+    try:
+        if json.loads(result["message"]["content"]) != {"status": "ok"}:
+            raise ValueError()
+    except (ValueError, TypeError, KeyError):
+        raise ProviderError("The provider responded, but this model/output mode did not return valid test JSON. Try JSON schema or another model.") from None
+    return {"ok": True, "message": "Connected. The model returned valid JSON.", **config.public()}

@@ -1,0 +1,56 @@
+name: CT2 Studio checks and release
+
+on:
+  push:
+    branches: [main]
+    paths: ['studio/**', '.github/workflows/ct2-studio.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Test application without model weights or API keys
+        working-directory: studio
+        run: python -m unittest discover -s tests -p "test_*.py"
+      - name: Check JavaScript syntax
+        run: node --check studio/web/app.js
+      - name: Build distribution
+        run: python studio/build_release.py --output dist
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - run: python studio/build_release.py --output dist
+      - name: Publish versioned software preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          version=$(python -c "import sys; sys.path.insert(0, 'studio'); from build_release import VERSION; print(VERSION)")
+          tag="studio-v$version"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists; bump VERSION to publish a new version."
+          else
+            gh release create "$tag" "dist/ct2-studio-v$version.zip" "dist/ct2-studio-v$version.zip.sha256" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "CT2 Studio v$version — software preview" --prerelease --notes-file studio/RELEASE_NOTES.md
+          fi
