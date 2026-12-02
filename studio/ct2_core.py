@@ -13,7 +13,8 @@ Input must start with ATG and have exactly one terminal standard-code stop.
 The tested CT2 width supports at most 510 codons including stop.
 
 Requirements already installed in this project:
-  ~/ct2-robot/ct2_assets_222395 and checkpoints/update_000222395.ckpt
+  Bundled ct2_assets_222395 helpers and checkpoints/update_000273192.ckpt
+  (update_000222395.ckpt remains supported when the preferred checkpoint is absent)
   PyTorch and Transformers 4.51.3 in .venv-ct2-studio
   Ollama at http://127.0.0.1:11435 with qwen3.5:122b available
 No additional packages, training, downloads or Twist credentials are needed.
@@ -322,7 +323,9 @@ import random
 import sys
 import time
 
-_CT2_CHECKPOINT_SHA = "6d3b8034533d7c8d2429a23ab10bec954d3b9b896dd86f809e1ce53e0fb2662b"
+from checkpoint_registry import CHECKPOINTS, DEFAULT_UPDATE, select_checkpoint
+
+_CT2_CHECKPOINT_SHA = CHECKPOINTS[DEFAULT_UPDATE]["sha256"]
 _CT2_HOST = "Escherichia coli str. K-12 substr. MG1655"
 _CT2_CODE = dict(zip(("".join(x) for x in itertools.product("TCAG", repeat=3)),
     "FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"))
@@ -432,16 +435,76 @@ def _ct2_device(torch, requested="auto"):
     return requested
 
 
+def _ct2_validate_checkpoint(checkpoint, spec, torch):
+    """Check release identity and architecture before loading model parameters.
+
+    The verified helper subsequently uses load_state_dict(strict=True), checking
+    every remaining parameter name and shape against this architecture.
+    """
+    if not isinstance(checkpoint, dict) or checkpoint.get("format") != "ct2-production-v1":
+        raise ValueError("CT2 checkpoint must have format ct2-production-v1.")
+    update = checkpoint.get("completed_updates")
+    if type(update) is not int or update != spec["update"]:
+        raise ValueError(f"CT2 checkpoint update metadata must be {spec['update']}; found {update!r}.")
+    config = checkpoint.get("model_config")
+    if not isinstance(config, dict):
+        raise ValueError("CT2 checkpoint is missing its model_config object.")
+    expected_config = {"vocab_size": 90, "hidden_size": 768, "num_hidden_layers": 22,
+                       "num_attention_heads": 12, "max_position_embeddings": 2048}
+    for key, expected in expected_config.items():
+        if type(config.get(key)) is not int or config[key] != expected:
+            raise ValueError(f"CT2 checkpoint model_config.{key} must be {expected}.")
+    if config.get("model_type", "modernbert") != "modernbert":
+        raise ValueError("CT2 checkpoint model_type must be modernbert.")
+    scale = checkpoint.get("species_embed_scale")
+    if type(scale) not in (int, float) or not math.isfinite(scale) or not math.isclose(scale, .0347, rel_tol=0, abs_tol=1e-12):
+        raise ValueError("CT2 checkpoint species_embed_scale must remain 0.0347 for these assets.")
+    state = checkpoint.get("state_dict")
+    if not isinstance(state, dict) or not state:
+        raise ValueError("CT2 checkpoint is missing a nonempty state_dict.")
+    if any(not isinstance(key, str) or not torch.is_tensor(value) for key, value in state.items()):
+        raise ValueError("CT2 checkpoint state_dict must map parameter names to tensors.")
+    expected_shapes = {"species_embed.weight": (28678, 768),
+                       "model.model.embeddings.tok_embeddings.weight": (90, 768)}
+    for key, expected in expected_shapes.items():
+        if key not in state or tuple(state[key].shape) != expected:
+            raise ValueError(f"CT2 checkpoint tensor {key} must have shape {expected}.")
+    layer_indices = set()
+    prefix = "model.model.layers."
+    for key in state:
+        if key.startswith(prefix):
+            index = key[len(prefix):].split(".", 1)[0]
+            if not index.isdigit():
+                raise ValueError("CT2 checkpoint contains an invalid encoder layer index.")
+            layer_indices.add(int(index))
+    if layer_indices != set(range(22)):
+        raise ValueError("CT2 checkpoint must contain encoder layers 0 through 21.")
+
+
+def _ct2_validate_tokenizer(tokenizer):
+    specials = ["[UNK]", "[CLS]", "[SEP]", "[PAD]", "[MASK]"]
+    amino_acids = sorted(set(_CT2_CODE.values()) - {"*"})
+    tokens = specials + [aa.lower() + "_unk" for aa in amino_acids] + ["__unk"]
+    tokens += [("__" if _CT2_CODE[codon] == "*" else _CT2_CODE[codon].lower() + "_") + codon.lower()
+               for codon in sorted(_CT2_CODE)]
+    if tokenizer.get_vocab() != {token: index for index, token in enumerate(tokens)}:
+        raise ValueError("CT2 tokenizer token identities or indices differ from the supported checkpoints.")
+    for attribute, expected in (("unk_token_id", 0), ("cls_token_id", 1), ("sep_token_id", 2),
+                                ("pad_token_id", 3), ("mask_token_id", 4)):
+        if getattr(tokenizer, attribute, None) != expected:
+            raise ValueError("CT2 tokenizer special token mismatch: " + attribute)
+
+
 class CT2Adapter:
     def __init__(self, root: Path, device="auto"):
         started = time.monotonic()
         root = Path(root).expanduser().resolve()
         assets = assets_directory(root)
-        checkpoint_path = root / "checkpoints/update_000222395.ckpt"
+        checkpoint_path, checkpoint_spec = select_checkpoint(root)
         if not checkpoint_path.is_file() or not (assets / "SHA256SUMS").is_file():
-            raise FileNotFoundError("CT2 model weights or assets are missing. Place update_000222395.ckpt in the checkpoints/ directory under CT2_STUDIO_ROOT or --root. The matching supporting assets are bundled with the app.")
-        if _ct2_sha256(checkpoint_path) != _CT2_CHECKPOINT_SHA:
-            raise ValueError("CT2 checkpoint SHA-256 mismatch.")
+            raise FileNotFoundError(f"CT2 model weights or assets are missing. Place {checkpoint_spec['filename']} in the checkpoints/ directory under CT2_STUDIO_ROOT or --root. The matching supporting assets are bundled with the app.")
+        if _ct2_sha256(checkpoint_path) != checkpoint_spec["sha256"]:
+            raise ValueError(f"CT2 checkpoint SHA-256 mismatch for update {checkpoint_spec['update']}. No fallback checkpoint was loaded.")
         verified = {}
         for line in (assets / "SHA256SUMS").read_text().splitlines():
             if not line.strip():
@@ -482,14 +545,21 @@ class CT2Adapter:
         if collator.CODE != _CT2_CODE:
             raise ValueError("Checkpoint collator differs from the independently defined standard code.")
         mapping = json.loads((assets / "source/species_to_id.json").read_text())
+        if not isinstance(mapping, dict) or len(mapping) != 26678 or any(
+            not isinstance(name, str) or type(index) is not int for name, index in mapping.items()
+        ) or set(mapping.values()) != set(range(26678)):
+            raise ValueError("CT2 species mapping must contain exactly the 26,678 supported species indices.")
         if type(mapping.get(_CT2_HOST)) is not int or mapping[_CT2_HOST] != 7917:
             raise ValueError("Verified K-12 MG1655 species mapping is missing or changed.")
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False, mmap=True)
-        if checkpoint.get("format") != "ct2-production-v1" or checkpoint.get("completed_updates") != 222395:
-            raise ValueError("Unexpected CT2 checkpoint format or update count.")
+        _ct2_validate_checkpoint(checkpoint, checkpoint_spec, torch)
         self.tokenizer = loader.tokenizer_at(assets)
-        self.model = loader.build_from_state(checkpoint["model_config"], checkpoint["state_dict"],
-            checkpoint["species_embed_scale"], self.tokenizer, torch.device("cpu"))
+        _ct2_validate_tokenizer(self.tokenizer)
+        try:
+            self.model = loader.build_from_state(checkpoint["model_config"], checkpoint["state_dict"],
+                checkpoint["species_embed_scale"], self.tokenizer, torch.device("cpu"))
+        except (RuntimeError, ValueError, KeyError) as exc:
+            raise ValueError(f"CT2 update {checkpoint_spec['update']} has incompatible model configuration or state tensor names/shapes: {exc}") from exc
         del checkpoint
         gc.collect()
         self.model.requires_grad_(False).eval().to(device)
@@ -498,8 +568,8 @@ class CT2Adapter:
         self.vocab, self.codon_token = self.tokenizer.get_vocab(), collator.codon_token
         self.calls = 0
         self.last_call = None
-        self.provenance = {"checkpoint": str(checkpoint_path), "checkpoint_sha256": _CT2_CHECKPOINT_SHA,
-            "completed_updates": 222395, "asset_sha256": verified, "host": _CT2_HOST,
+        self.provenance = {"checkpoint": str(checkpoint_path), "checkpoint_sha256": checkpoint_spec["sha256"],
+            "completed_updates": checkpoint_spec["update"], "asset_sha256": verified, "host": _CT2_HOST,
             "host_id": self.host_id, "device": device, "torch_version": torch.__version__,
             "transformers_version": transformers.__version__, "frozen": True, "context_width": 512,
             "sampler": "all synonymous codons; private Python CPU RNG",
@@ -1010,7 +1080,7 @@ import tempfile
 import traceback
 
 
-SCRIPT_VERSION = "ct2_studio_repair_v0.2.0"
+SCRIPT_VERSION = "ct2_studio_repair_v0.2.1"
 CC22_INPUT_SHA256 = "c1d805de5940574cdb01626b45903182fc0658084ccbeff40e01d290cb37c3fe"
 HISTORICAL_TWIST = {
     "source": "User-provided screenshot of the cc_22 draft; manually transcribed",

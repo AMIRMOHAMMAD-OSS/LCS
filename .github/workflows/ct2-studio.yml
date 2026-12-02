@@ -3,14 +3,37 @@ name: CT2 Studio checks and release
 on:
   push:
     branches: [main]
-    paths: ['studio/**', '.github/workflows/ct2-studio.yml']
+    paths: ['studio/**', '.github/workflows/ct2-studio.yml', '.github/scripts/ct2-smoke.py']
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  revision:
+    if: github.event_name != 'release' || github.event.release.tag_name == 'ct2-model-273192'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - name: Freeze the application revision for every job
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = release ]; then
+            revision=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+          else
+            revision="$GITHUB_SHA"
+          fi
+          printf 'sha=%s\n' "$revision" >> "$GITHUB_OUTPUT"
+
   test:
+    needs: revision
     strategy:
       fail-fast: false
       matrix:
@@ -19,6 +42,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.revision.outputs.sha }}
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.11'
@@ -30,14 +55,48 @@ jobs:
       - name: Build distribution
         run: python studio/build_release.py --output dist
 
+  inference:
+    needs: [revision, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.revision.outputs.sha }}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Download the separately published checkpoint
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/ct2-download"
+          gh release download ct2-model-273192 --repo "$GITHUB_REPOSITORY" --pattern update_000273192.ckpt --dir "$RUNNER_TEMP/ct2-download"
+      - name: Verify and install the checkpoint
+        shell: bash
+        run: python studio/model_assets.py install-checkpoint --checkpoint "$RUNNER_TEMP/ct2-download/update_000273192.ckpt" --root "$RUNNER_TEMP/ct2-model"
+      - name: Install the CPU inference environment
+        run: |
+          python -m pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install transformers==4.51.3
+      - name: Generate with real CT2 and verify translation
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+        shell: bash
+        run: python .github/scripts/ct2-smoke.py --root "$RUNNER_TEMP/ct2-model"
+
   release:
-    needs: test
+    needs: [revision, test, inference]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.revision.outputs.sha }}
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.11'
@@ -45,6 +104,7 @@ jobs:
       - name: Publish versioned software preview
         env:
           GH_TOKEN: ${{ github.token }}
+          CT2_SOURCE_SHA: ${{ needs.revision.outputs.sha }}
         shell: bash
         run: |
           version=$(python -c "import sys; sys.path.insert(0, 'studio'); from build_release import VERSION; print(VERSION)")
@@ -52,5 +112,5 @@ jobs:
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release $tag already exists; bump VERSION to publish a new version."
           else
-            gh release create "$tag" "dist/ct2-studio-v$version.zip" "dist/ct2-studio-v$version.zip.sha256" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "CT2 Studio v$version — software preview" --prerelease --notes-file studio/RELEASE_NOTES.md
+            gh release create "$tag" "dist/ct2-studio-v$version.zip" "dist/ct2-studio-v$version.zip.sha256" --repo "$GITHUB_REPOSITORY" --target "$CT2_SOURCE_SHA" --title "CT2 Studio v$version — software preview" --prerelease --notes-file studio/RELEASE_NOTES.md
           fi

@@ -2,9 +2,9 @@
 
 A local chat application for CodonTransformer2. Connect your own language model, discuss a protein, generate host-conditioned coding DNA with CT2, and inspect or refine potential synthesis concerns.
 
-**Version 0.2.0 is a software preview.** Chat works with your own API connection. The matching inference code, tokenizer, and species map are included. DNA generation and refinement require the separately supplied, verified CT2 checkpoint. This download does not contain that checkpoint, and it does not substitute a simulated generator when it is missing.
+**Version 0.2.1 is a software preview.** Chat works with your own API connection. The matching inference code, tokenizer, and species map are included. DNA generation and refinement require the separately supplied, verified CT2 checkpoint. This download does not contain that checkpoint, and it does not substitute a simulated generator when it is missing.
 
-[Download CT2 Studio ZIP](https://github.com/AMIRMOHAMMAD-OSS/LCS/releases/download/studio-v0.2.0/ct2-studio-v0.2.0.zip) · [Source code](https://github.com/AMIRMOHAMMAD-OSS/LCS/tree/main/studio)
+[Download CT2 Studio ZIP](https://github.com/AMIRMOHAMMAD-OSS/LCS/releases/download/studio-v0.2.1/ct2-studio-v0.2.1.zip) · [Source code](https://github.com/AMIRMOHAMMAD-OSS/LCS/tree/main/studio)
 
 ## Start the application
 
@@ -51,19 +51,32 @@ Models must follow CT2 Studio's structured decisions. Compatibility depends on t
 
 ## Enable CT2 generation
 
-Use the frozen demo checkpoint **`update_000222395.ckpt`**. Its matching helper code, tokenizer, species map, and checksums are included under `bundled_assets/ct2_assets_222395/`. Training files or a different checkpoint cannot replace this release's verified checkpoint.
+This release supports the frozen checkpoint **`update_000273192.ckpt`** and the earlier **`update_000222395.ckpt`**. CT2 Studio prefers 273192 when installed and otherwise uses 222395. Each checkpoint must match its approved SHA-256; an arbitrary training checkpoint cannot replace it.
+
+The software ZIP is small. The 273192 checkpoint is a separate **1,596,499,650-byte download (about 1.60 GB)** from the [CT2 model release](https://github.com/AMIRMOHAMMAD-OSS/LCS/releases/tag/ct2-model-273192). Download `update_000273192.ckpt` from that release's Assets section. The application release workflow requires this model download and a successful real CPU inference check before it publishes the app ZIP.
+
+The unchanged helper code, tokenizer, species map, and checksums are included under `bundled_assets/ct2_assets_222395/` and are used for both supported checkpoints. The helper folder's name does not select the model version.
+
+| Checkpoint 273192 | Verified identity |
+| --- | --- |
+| Filename | `update_000273192.ckpt` |
+| Size | `1596499650` bytes |
+| SHA-256 | `2181e8b94eb9f969d38377855244375684415b516ce936bc1f34adf859b7673a` |
+
+The release workflow loads the actual checkpoint on CPU, observes a ModernBERT forward pass, and independently verifies that a short generated DNA sequence translates to the requested protein. This is a loading and generation smoke check, not a biological-performance benchmark or validation of every device. API-provider tests use simulated responses; use Test & connect for your own account and model.
 
 Install the checkpoint into a model folder:
 
 ```bash
-python model_assets.py install-checkpoint --checkpoint /path/to/update_000222395.ckpt --root /path/to/ct2-robot
+python model_assets.py install-checkpoint --checkpoint /path/to/update_000273192.ckpt --root /path/to/ct2-robot
 ```
 
-The installer checks the checkpoint's pinned SHA-256 before accepting it. CT2 Studio uses the bundled supporting files when the model folder has no `ct2_assets_222395` directory. An existing complete installation can use these paths directly:
+The installer accepts either approved checkpoint hash and chooses its corresponding filename. To install the earlier version, pass the path to `update_000222395.ckpt` instead. CT2 Studio uses the bundled supporting files when the model folder has no `ct2_assets_222395` directory. An existing complete installation can use these paths directly:
 
 | Path relative to the model root | Purpose |
 | --- | --- |
-| `checkpoints/update_000222395.ckpt` | Frozen CT2 checkpoint |
+| `checkpoints/update_000273192.ckpt` | Preferred frozen CT2 checkpoint |
+| `checkpoints/update_000222395.ckpt` | Supported earlier checkpoint, used when 273192 is absent |
 | `ct2_assets_222395/SHA256SUMS` | Checksums for the supporting files |
 | `ct2_assets_222395/candidate_model.py` | Matching inference model code |
 | `ct2_assets_222395/candidate_collator.py` | Matching codon/token helpers |
@@ -97,10 +110,10 @@ You may set `CT2_STUDIO_ROOT` to remember the model folder. Its default is `~/ct
 
 ### Install a model bundle
 
-A public checkpoint download is not yet provided with this software preview. Once the maintainer provides it through the repository's downloads or releases, download the checkpoint and use `install-checkpoint` above. A complete model ZIP can alternatively be installed with:
+The checkpoint release is separate from application release `studio-v0.2.1`. Download the checkpoint and use `install-checkpoint` above. [GitHub requires each release asset to be under 2 GiB](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas); this checkpoint fits as one separate asset. Keep space for both the downloaded file and its installed copy. The installer hashes and copies the file in bounded chunks. A complete model ZIP can alternatively be installed with:
 
 ```bash
-python model_assets.py install --archive ct2-model-222395.zip --root /path/to/ct2-robot
+python model_assets.py install --archive ct2-model.zip --root /path/to/ct2-robot
 ```
 
 The installer checks the checkpoint and supporting files before installing them. It does not silently replace a different model installation.
@@ -108,10 +121,10 @@ The installer checks the checkpoint and supporting files before installing them.
 **Maintainer export:** on a computer that already holds the verified checkpoint and supporting files, create the shareable model bundle with:
 
 ```bash
-python model_assets.py export --root /path/to/ct2-robot --output ct2-model-222395.zip
+python model_assets.py export --root /path/to/ct2-robot --output ct2-model.zip
 ```
 
-Upload that model bundle to the repository's GitHub release or download location before telling users that model installation is available. The exporter includes the verified model files; it excludes conversation logs, API keys, and generated designs.
+The export uses the selected supported checkpoint available in that model folder. Upload the checkpoint or complete bundle to the repository's GitHub release before telling users that model downloads are available. The exporter includes verified model files; it excludes conversation logs, API keys, and generated designs.
 
 ## Try a design
 

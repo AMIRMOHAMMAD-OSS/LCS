@@ -27,7 +27,7 @@ from engine import Engine, validate_protein
 import ct2_core as core
 from providers import ProviderConfig, ProviderError, ProviderTransport, provider_catalog, test_connection
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 DEFAULT_HOST = {"name": "Escherichia coli str. K-12 substr. MG1655", "id": 7917}
 EGFP = "MVSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTTGKLPVPWPTLVTTLTYGVQCFSRYPDHMKQHDFFKSAMPEGYVQERTIFFKDDGNYKTRAEVKFEGDTLVNRIELKGIDFKEDGNILGHKLEYNYNSHNVYIMADKQKNGIKVNFKIRHNIEDGSVQLADHYQQNTPIGDGPVLLPDNHYLSTQSALSKDPNEKRDHMVLLEFVTAAGITLGMDELYK"
 ISSUE_NAMES = {"homopolymer": "long runs of one nucleotide", "direct_repeat": "repeated DNA segments",

@@ -23,7 +23,7 @@ import ct2_core as core
 
 DEFAULT_HOST = {"name": core._CT2_HOST, "id": 7917}
 AMINO_ACIDS = frozenset("ACDEFGHIKLMNPQRSTVWY")
-VERSION = "ct2-studio-public-demo-0.2.0"
+VERSION = "ct2-studio-public-demo-0.2.1"
 K12_ALIASES = frozenset({
     "ecoli", "escherichiacoli", "k12", "mg1655", "ecolik12", "escherichiacolik12",
     "ecolik12mg1655", "escherichiacolik12mg1655",
@@ -216,7 +216,7 @@ class Engine:
         now = time.monotonic()
         if self._health_cache is not None and now - self._health_at < 8:
             return json.loads(json.dumps(self._health_cache))
-        checkpoint = self.root / "checkpoints/update_000222395.ckpt"
+        checkpoint, checkpoint_spec = core.select_checkpoint(self.root)
         assets = core.assets_directory(self.root)
         files = [checkpoint] + [
             assets / name for name in (
@@ -228,7 +228,9 @@ class Engine:
                          "CT2 files are available; hashes are checked before first inference." if not missing else
                          "CT2 setup is incomplete. Place the checkpoint under your model folder's checkpoints/ directory. Missing: " + ", ".join(missing),
                "device": self.device, "checkpoint_available": checkpoint.is_file(),
-               "assets_available": all(path.is_file() for path in files[1:])}
+               "assets_available": all(path.is_file() for path in files[1:]),
+               "selected_update": checkpoint_spec["update"],
+               "loaded_update": self._adapter.provenance.get("completed_updates") if self._adapter is not None else None}
         result = {"mode": "live", "ct2": ct2, "twist": {"connected": False}, "version": VERSION}
         self._health_cache, self._health_at = result, now
         return json.loads(json.dumps(result))
@@ -379,7 +381,7 @@ class Engine:
                                   "Translation and synonymous choices use the standard genetic code; alternative nuclear or organellar genetic codes are not supported.",
                                   "Local thresholds are heuristics and do not reproduce Twist's proprietary scoring.",
                                   "Host-conditioned codon generation does not establish improved expression.",
-                                  "The frozen checkpoint is intermediate update 222395, not a claim of completed training."]}
+                                  "The selected frozen checkpoint is intermediate update " + str(design["provenance"].get("ct2", {}).get("completed_updates", "unknown")) + ", not a claim of completed training."]}
         core._dump(directory / "report.json", report)
         audit = design["audit"]
         metrics = audit["metrics"]

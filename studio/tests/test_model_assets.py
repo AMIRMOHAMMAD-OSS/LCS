@@ -18,7 +18,13 @@ class AssetTests(unittest.TestCase):
         self.source.mkdir()
         self.checkpoint = b"TEST FIXTURE: not CT2 weights"
         self.digest = hashlib.sha256(self.checkpoint).hexdigest()
-        self.patch = mock.patch.object(assets, "CHECKPOINT_SHA", self.digest)
+        self.legacy_checkpoint = b"TEST FIXTURE: legacy weights, also not CT2"
+        self.legacy_digest = hashlib.sha256(self.legacy_checkpoint).hexdigest()
+        self.legacy_name = "checkpoints/update_000222395.ckpt"
+        self.patch = mock.patch.dict(assets.CHECKPOINTS, {
+            273192: {"update": 273192, "filename": "update_000273192.ckpt", "sha256": self.digest},
+            222395: {"update": 222395, "filename": "update_000222395.ckpt", "sha256": self.legacy_digest},
+        }, clear=True)
         self.patch.start()
         path = self.source / assets.CHECKPOINT
         path.parent.mkdir(parents=True)
@@ -59,8 +65,60 @@ class AssetTests(unittest.TestCase):
         target = self.root / "checkpoint-only"
         result = assets.install_checkpoint(self.source / assets.CHECKPOINT, target)
         self.assertTrue(result["installed"])
+        self.assertEqual(result["checkpoint_update"], 273192)
         self.assertEqual((target / assets.CHECKPOINT).read_bytes(), self.checkpoint)
         self.assertFalse(assets.install_checkpoint(self.source / assets.CHECKPOINT, target)["installed"])
+
+    def test_hash_selects_correct_filename_and_preserves_legacy(self):
+        target = self.root / "both"
+        renamed_legacy = self.root / "downloaded-model.bin"
+        renamed_legacy.write_bytes(self.legacy_checkpoint)
+        legacy = assets.install_checkpoint(renamed_legacy, target)
+        current = assets.install_checkpoint(self.source / assets.CHECKPOINT, target)
+        self.assertEqual(legacy["checkpoint_update"], 222395)
+        self.assertEqual(current["checkpoint_update"], 273192)
+        self.assertEqual((target / self.legacy_name).read_bytes(), self.legacy_checkpoint)
+        self.assertEqual((target / assets.CHECKPOINT).read_bytes(), self.checkpoint)
+
+    def test_legacy_bundle_round_trip(self):
+        (self.source / assets.CHECKPOINT).unlink()
+        (self.source / self.legacy_name).write_bytes(self.legacy_checkpoint)
+        archive, result = self.make_archive()
+        self.assertEqual(result["checkpoint_update"], 222395)
+        target = self.root / "legacy-installed"
+        installed = assets.install_assets(archive, target)
+        self.assertEqual(installed["checkpoint_update"], 222395)
+        self.assertEqual((target / self.legacy_name).read_bytes(), self.legacy_checkpoint)
+        self.assertFalse((target / assets.CHECKPOINT).exists())
+
+    def test_export_chooses_newer_and_does_not_fallback_from_corruption(self):
+        (self.source / self.legacy_name).write_bytes(self.legacy_checkpoint)
+        archive, result = self.make_archive()
+        self.assertEqual(result["checkpoint_update"], 273192)
+        with zipfile.ZipFile(archive) as bundle:
+            self.assertIn(assets.CHECKPOINT, bundle.namelist())
+            self.assertNotIn(self.legacy_name, bundle.namelist())
+        (self.source / assets.CHECKPOINT).write_bytes(b"corrupt preferred checkpoint")
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            assets.export_assets(self.source, self.root / "second.zip")
+
+    def test_bundle_rejects_multiple_checkpoint_versions(self):
+        archive, _ = self.make_archive()
+        with zipfile.ZipFile(archive, "a") as bundle:
+            bundle.writestr(self.legacy_name, self.legacy_checkpoint)
+        target = self.root / "ambiguous"
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            assets.install_assets(archive, target)
+        self.assertFalse((target / "checkpoints").exists())
+
+    def test_bundle_rejects_checkpoint_bytes_under_wrong_version_name(self):
+        archive, _ = self.make_archive()
+        wrong = self.root / "wrong-version.zip"
+        with zipfile.ZipFile(archive) as source, zipfile.ZipFile(wrong, "w") as bundle:
+            for name in source.namelist():
+                bundle.writestr(self.legacy_name if name == assets.CHECKPOINT else name, source.read(name))
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            assets.install_assets(wrong, self.root / "wrong-version")
 
     def test_checkpoint_only_rejects_bad_weights_and_preserves_existing(self):
         target = self.root / "checkpoint-only"
@@ -157,6 +215,7 @@ class ReleaseTests(unittest.TestCase):
                 self.assertNotIn("ct2-studio/BUILD_INFO.json", names)
                 self.assertNotIn("ct2-studio/tests/credentials.txt", names)
                 self.assertIn("ct2-studio/tests/test_example.py", names)
+                self.assertIn("ct2-studio/checkpoint_registry.py", names)
                 self.assertNotEqual(archive.read("ct2-studio/SHA256SUMS"), b"stale-checksum")
 
 

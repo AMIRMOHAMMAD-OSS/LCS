@@ -17,9 +17,10 @@ import stat
 import tempfile
 import zipfile
 
-CHECKPOINT = "checkpoints/update_000222395.ckpt"
+from checkpoint_registry import CHECKPOINTS, DEFAULT_UPDATE, select_checkpoint
+
+CHECKPOINT = "checkpoints/" + CHECKPOINTS[DEFAULT_UPDATE]["filename"]
 ASSETS = "ct2_assets_222395"
-CHECKPOINT_SHA = "6d3b8034533d7c8d2429a23ab10bec954d3b9b896dd86f809e1ce53e0fb2662b"
 REQUIRED = {"candidate_model.py", "candidate_collator.py", "source/CodonTransformerTokenizer.json", "source/species_to_id.json"}
 MAX_BYTES = 4 * 1024 ** 3
 MAX_FILES = 10000
@@ -98,14 +99,20 @@ def regular_path(root, name):
     return path
 
 
-def verify_layout(root):
+def _verified_layout(root):
     root = Path(root).expanduser().resolve()
-    manifest_path = regular_path(root, ASSETS + "/SHA256SUMS")
+    _, checkpoint = select_checkpoint(root)
+    checkpoint_name = "checkpoints/" + checkpoint["filename"]
+    local_assets = root / ASSETS
+    support_root = root if local_assets.exists() or local_assets.is_symlink() else Path(__file__).parent / "bundled_assets"
+    manifest_path = regular_path(support_root, ASSETS + "/SHA256SUMS")
     entries = parse_manifest(manifest_path.read_bytes())
-    expected = {CHECKPOINT: CHECKPOINT_SHA, **{ASSETS + "/" + name: digest for name, digest in entries.items()}}
+    expected = {checkpoint_name: checkpoint["sha256"], **{ASSETS + "/" + name: digest for name, digest in entries.items()}}
+    sources = {checkpoint_name: regular_path(root, checkpoint_name),
+               **{ASSETS + "/" + name: regular_path(support_root, ASSETS + "/" + name) for name in entries}}
     total = 0
     for name, digest in expected.items():
-        path = regular_path(root, name)
+        path = sources[name]
         if not path.is_file():
             raise ValueError("Missing model file: " + name)
         total += path.stat().st_size
@@ -114,12 +121,18 @@ def verify_layout(root):
         if sha256(path) != digest:
             raise ValueError("SHA-256 mismatch: " + name)
     expected[ASSETS + "/SHA256SUMS"] = sha256(manifest_path)
-    return expected
+    sources[ASSETS + "/SHA256SUMS"] = manifest_path
+    return expected, sources, checkpoint
+
+
+def verify_layout(root):
+    """Verify the preferred available supported checkpoint and matching helpers."""
+    return _verified_layout(root)[0]
 
 
 def export_assets(root, output):
     root, output = Path(root).expanduser().resolve(), Path(output).expanduser().resolve()
-    entries = verify_layout(root)
+    entries, sources, checkpoint = _verified_layout(root)
     if output.exists():
         raise ValueError("The output file already exists; choose a new filename")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -131,35 +144,40 @@ def export_assets(root, output):
                 info.compress_type = zipfile.ZIP_DEFLATED
                 info.create_system = 3
                 info.external_attr = (stat.S_IFREG | 0o644) << 16
-                with regular_path(root, name).open("rb") as source, archive.open(info, "w", force_zip64=True) as target:
+                with sources[name].open("rb") as source, archive.open(info, "w", force_zip64=True) as target:
                     copy_verified(source, target, entries[name])
         # A hard link publishes the complete file without replacing an existing
         # destination; the staging link is removed by TemporaryDirectory.
         os.link(staged, output)
-    return {"path": str(output), "sha256": sha256(output), "files": len(entries), "bytes": output.stat().st_size}
+    return {"path": str(output), "sha256": sha256(output), "files": len(entries), "bytes": output.stat().st_size,
+            "checkpoint_update": checkpoint["update"], "checkpoint_sha256": checkpoint["sha256"]}
 
 
 def install_checkpoint(checkpoint, root):
     """Install the pinned weights; model helper files are shipped with the app."""
     checkpoint = Path(checkpoint).expanduser().resolve()
     root = Path(root).expanduser().resolve()
-    if not checkpoint.is_file() or checkpoint.stat().st_size > MAX_BYTES or sha256(checkpoint) != CHECKPOINT_SHA:
-        raise ValueError("The checkpoint does not match the frozen CT2 update_000222395 SHA-256")
+    if not checkpoint.is_file() or checkpoint.stat().st_size > MAX_BYTES:
+        raise ValueError("The checkpoint does not match a supported frozen CT2 checkpoint")
+    digest = sha256(checkpoint)
+    spec = next((dict(value) for value in CHECKPOINTS.values() if value["sha256"] == digest), None)
+    if spec is None:
+        raise ValueError("The checkpoint does not match any approved frozen CT2 SHA-256")
     root.mkdir(parents=True, exist_ok=True)
-    destination = regular_path(root, CHECKPOINT)
+    destination = regular_path(root, "checkpoints/" + spec["filename"])
     if destination.exists():
-        if not destination.is_file() or sha256(destination) != CHECKPOINT_SHA:
+        if not destination.is_file() or sha256(destination) != digest:
             raise ValueError("The existing checkpoint differs; nothing was replaced")
-        return {"path": str(destination), "installed": False, "checkpoint_sha256": CHECKPOINT_SHA}
+        return {"path": str(destination), "installed": False, "checkpoint_update": spec["update"], "checkpoint_sha256": digest}
     with tempfile.TemporaryDirectory(prefix=".ct2-checkpoint-", dir=root) as temp:
         staged = Path(temp) / "checkpoint.ckpt"
         with checkpoint.open("rb") as source, staged.open("xb") as target:
-            copy_verified(source, target, CHECKPOINT_SHA)
+            copy_verified(source, target, digest)
         destination.parent.mkdir(parents=True, exist_ok=True)
         # Exclusive publication also prevents two simultaneous installers from
         # replacing one another's files.
         os.link(staged, destination)
-    return {"path": str(destination), "installed": True, "checkpoint_sha256": CHECKPOINT_SHA}
+    return {"path": str(destination), "installed": True, "checkpoint_update": spec["update"], "checkpoint_sha256": digest}
 
 
 def install_assets(archive_path, root, expected_zip_sha=None):
@@ -180,6 +198,7 @@ def install_assets(archive_path, root, expected_zip_sha=None):
         with tempfile.TemporaryDirectory(prefix=".ct2-assets-", dir=root) as temp:
             staging = Path(temp)
             with zipfile.ZipFile(archive_path) as archive:
+                approved_names = {"checkpoints/" + spec["filename"] for spec in CHECKPOINTS.values()}
                 infos = archive.infolist()
                 if len(infos) > MAX_FILES + 2 or sum(i.file_size for i in infos) > MAX_BYTES:
                     raise ValueError("The model archive exceeds the supported size")
@@ -191,18 +210,20 @@ def install_assets(archive_path, root, expected_zip_sha=None):
                         raise ValueError("Duplicate paths or directory entries in model archive")
                     if info.flag_bits & 1 or stat.S_ISLNK(info.external_attr >> 16):
                         raise ValueError("Encrypted or linked model files are not supported")
-                    if name != CHECKPOINT and not name.startswith(ASSETS + "/"):
+                    if name not in approved_names and not name.startswith(ASSETS + "/"):
                         raise ValueError("Unexpected file in model archive: " + name)
                     names.add(name)
                     folded.add(name.casefold())
                 manifest_name = ASSETS + "/SHA256SUMS"
-                if manifest_name not in names or CHECKPOINT not in names:
-                    raise ValueError("The archive is missing the checkpoint or asset manifest")
+                checkpoint_names = names & approved_names
+                if manifest_name not in names or len(checkpoint_names) != 1:
+                    raise ValueError("The archive must contain exactly one approved checkpoint and its asset manifest")
+                checkpoint_name = next(iter(checkpoint_names))
                 manifest_info = archive.getinfo(manifest_name)
                 if manifest_info.file_size > 2 * 1024 ** 2:
                     raise ValueError("The asset manifest is unexpectedly large")
                 manifest = parse_manifest(archive.read(manifest_name))
-                expected_names = {CHECKPOINT, manifest_name, *(ASSETS + "/" + name for name in manifest)}
+                expected_names = {checkpoint_name, manifest_name, *(ASSETS + "/" + name for name in manifest)}
                 if names != expected_names:
                     raise ValueError("Archive files do not match the asset manifest")
                 for info in infos:
@@ -210,7 +231,7 @@ def install_assets(archive_path, root, expected_zip_sha=None):
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     with archive.open(info) as source, destination.open("xb") as target:
                         shutil.copyfileobj(source, target, 8 * 1024 ** 2)
-            entries = verify_layout(staging)
+            entries, _, checkpoint = _verified_layout(staging)
             # Validate every destination before making any model files visible.
             for name, digest in entries.items():
                 destination = regular_path(root, name)
@@ -229,7 +250,8 @@ def install_assets(archive_path, root, expected_zip_sha=None):
                     if path.is_relative_to(root):
                         path.unlink(missing_ok=True)
                 raise
-        return {"root": str(root), "installed_files": len(created), "verified_files": len(entries), "checkpoint_sha256": CHECKPOINT_SHA}
+        return {"root": str(root), "installed_files": len(created), "verified_files": len(entries),
+                "checkpoint_update": checkpoint["update"], "checkpoint_sha256": checkpoint["sha256"]}
     finally:
         lock.unlink(missing_ok=True)
 

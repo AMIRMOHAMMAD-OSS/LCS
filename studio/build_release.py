@@ -8,9 +8,9 @@ from pathlib import Path
 import stat
 import zipfile
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 FILES = (
-    "app.py", "conversation.py", "engine.py", "ct2_core.py", "providers.py",
+    "app.py", "conversation.py", "engine.py", "ct2_core.py", "providers.py", "checkpoint_registry.py",
     "model_assets.py", "build_release.py", "README.md", "RELEASE_NOTES.md", "LICENSE",
     "launch.sh", "launch_mac.sh", "launch_windows.bat", "requirements-ct2.txt",
     ".gitignore", "web/index.html", "web/app.js", "web/style.css",

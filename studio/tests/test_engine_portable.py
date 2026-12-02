@@ -57,7 +57,7 @@ class PortableEngineTests(unittest.TestCase):
             health = engine.health()
         self.assertFalse(health["ct2"]["ready"])
         self.assertFalse(health["ct2"]["loaded"])
-        self.assertIn("update_000222395.ckpt", health["ct2"]["detail"])
+        self.assertIn("update_000273192.ckpt", health["ct2"]["detail"])
         self.assertNotIn("qwen", health)
         self.assertNotIn("llm", health)
 
@@ -86,7 +86,7 @@ class PortableEngineTests(unittest.TestCase):
         self.assertTrue(health["assets_available"])
         self.assertFalse(health["checkpoint_available"])
         self.assertFalse(health["ready"])
-        self.assertIn("update_000222395.ckpt", health["detail"])
+        self.assertIn("update_000273192.ckpt", health["detail"])
         self.assertNotIn("species_to_id.json", health["detail"])
 
     def test_incomplete_explicit_assets_are_not_hidden_by_bundled_fallback(self):
