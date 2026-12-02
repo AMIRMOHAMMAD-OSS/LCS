@@ -56,7 +56,7 @@ jobs:
         run: python studio/build_release.py --output dist
 
   inference:
-    needs: [revision, test]
+    needs: revision
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
