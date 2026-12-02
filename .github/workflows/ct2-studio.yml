@@ -57,7 +57,11 @@ jobs:
 
   inference:
     needs: revision
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -69,23 +73,37 @@ jobs:
       - name: Download the separately published checkpoint
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: bash
+        shell: python
         run: |
-          mkdir -p "$RUNNER_TEMP/ct2-download"
-          gh release download ct2-model-273192 --repo "$GITHUB_REPOSITORY" --pattern update_000273192.ckpt --dir "$RUNNER_TEMP/ct2-download"
-      - name: Verify and install the checkpoint
-        shell: bash
-        run: python studio/model_assets.py install-checkpoint --checkpoint "$RUNNER_TEMP/ct2-download/update_000273192.ckpt" --root "$RUNNER_TEMP/ct2-model"
+          import os, pathlib, subprocess
+          destination = pathlib.Path(os.environ["RUNNER_TEMP"]) / "ct2-model" / "checkpoints"
+          destination.mkdir(parents=True, exist_ok=True)
+          subprocess.run(["gh", "release", "download", "ct2-model-273192", "--repo", os.environ["GITHUB_REPOSITORY"], "--pattern", "update_000273192.ckpt", "--dir", str(destination)], check=True)
+      - name: Verify the checkpoint in its final location
+        shell: python
+        run: |
+          import os, pathlib, subprocess, sys
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "ct2-model"
+          subprocess.run([sys.executable, "studio/model_assets.py", "install-checkpoint", "--checkpoint", str(root / "checkpoints/update_000273192.ckpt"), "--root", str(root)], check=True)
       - name: Install the CPU inference environment
         run: |
-          python -m pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install transformers==4.51.3
+          python -m pip install --no-cache-dir torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --no-cache-dir -r studio/requirements-ct2.txt
+      - name: Verify setup using the distributed preflight command
+        shell: python
+        run: |
+          import os, pathlib, subprocess, sys
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "ct2-model"
+          subprocess.run([sys.executable, "studio/check_setup.py", "--root", str(root)], check=True)
       - name: Generate with real CT2 and verify translation
         env:
           HF_HUB_OFFLINE: '1'
           TRANSFORMERS_OFFLINE: '1'
-        shell: bash
-        run: python .github/scripts/ct2-smoke.py --root "$RUNNER_TEMP/ct2-model"
+        shell: python
+        run: |
+          import os, pathlib, subprocess, sys
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "ct2-model"
+          subprocess.run([sys.executable, ".github/scripts/ct2-smoke.py", "--root", str(root)], check=True)
 
   release:
     needs: [revision, test, inference]

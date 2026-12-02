@@ -27,7 +27,7 @@ _CATALOG = (
      "default_model": "", "structured_output": "json_schema"},
     {"id": "gemini", "label": "Google Gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
      "requires_key": True, "key_url": "https://aistudio.google.com/apikey",
-     "default_model": "", "structured_output": "json_schema"},
+     "default_model": "gemini-3.5-flash-lite", "structured_output": "json_schema"},
     {"id": "anthropic", "label": "Anthropic Claude", "base_url": "https://api.anthropic.com/v1",
      "requires_key": True, "key_url": "https://console.anthropic.com/settings/keys",
      "default_model": "", "structured_output": "json_schema"},
@@ -38,6 +38,8 @@ _CATALOG = (
 )
 _PROVIDERS = {item["id"]: item for item in _CATALOG}
 _MODES = {"json_schema", "json_object", "text"}
+_ERROR_BODY_LIMIT = 16_384
+_ERROR_DETAIL_LIMIT = 512
 
 
 def provider_catalog():
@@ -153,6 +155,49 @@ def _json_text(content, secret):
     return json.dumps(_redact(decoded, secret), ensure_ascii=False, allow_nan=False)
 
 
+def _http_error_detail(error, secret):
+    """Read only bounded JSON error fields; never expose raw bodies or headers."""
+    try:
+        raw = error.read(_ERROR_BODY_LIMIT + 1)
+        if not isinstance(raw, bytes) or not raw or len(raw) > _ERROR_BODY_LIMIT:
+            return ""
+        data = json.loads(raw.decode("utf-8"))
+        fields = data.get("error") if isinstance(data, dict) else None
+        if not isinstance(fields, dict):
+            return ""
+        details = []
+        for name in ("message", "status", "type", "code"):
+            value = fields.get(name)
+            if name == "code" and type(value) is int:
+                value = str(value)
+            if not isinstance(value, str):
+                continue
+            # Decode JSON first, then redact the complete value before any
+            # truncation, including when a key straddles the display limit.
+            value = _redact(value, secret)
+            if "<" in value or ">" in value:
+                continue
+            value = re.sub(r"(?:\b[a-z][a-z0-9+.-]*://|(?<!\w)//|\bwww\.)\S+",
+                           "[URL omitted]", value, flags=re.IGNORECASE)
+            value = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", value).split())
+            if not value:
+                continue
+            if name != "message":
+                value = name + "=" + value[:80]
+            details.append(value)
+        detail = "; ".join(details)
+        if len(detail) > _ERROR_DETAIL_LIMIT:
+            detail = detail[:_ERROR_DETAIL_LIMIT] + "..."
+        return detail
+    except (OSError, ValueError, TypeError, UnicodeError, RecursionError, AttributeError):
+        return ""
+    finally:
+        try:
+            error.close()
+        except (OSError, ValueError):
+            pass
+
+
 class ProviderTransport:
     def __init__(self, config, *, opener=None):
         if not isinstance(config, ProviderConfig):
@@ -225,15 +270,20 @@ class ProviderTransport:
             data = json.loads(raw.decode("utf-8"))
         except HTTPError as exc:
             code = exc.code
-            exc.close()
+            detail = _http_error_detail(exc, self.config.api_key)
             advice = {
                 400: "Check the model ID and output mode. Some models need JSON-object or prompted JSON mode.",
                 401: "Check your API key.", 403: "Check account access, permissions and regional availability.",
                 404: "Check the model ID and API base URL.",
                 429: "Your provider's quota or rate limit was reached. Check API billing or retry later.",
+                503: "The service or selected model is temporarily unavailable. Retry later, or choose another model available in your API account.",
             }.get(code, "The provider could not complete the request. Retry later or check its status.")
+            if detail:
+                advice += " Provider details: " + detail
             raise ProviderError(f"Model provider returned HTTP {code}. {advice}") from None
-        except (URLError, OSError, TimeoutError):
+        except (URLError, OSError) as exc:
+            if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
+                raise ProviderError("The model provider timed out before completing the response. Check your connection, then retry or choose another model available in your API account.") from None
             raise ProviderError("Could not reach the model provider. Check the connection, API address and local model server.") from None
         except (ValueError, UnicodeError):
             raise ProviderError("The model provider returned an unreadable response. Check the API address and model compatibility.") from None

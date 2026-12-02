@@ -324,6 +324,7 @@ import sys
 import time
 
 from checkpoint_registry import CHECKPOINTS, DEFAULT_UPDATE, select_checkpoint
+from windows_runtime import preload_windows_runtime
 
 _CT2_CHECKPOINT_SHA = CHECKPOINTS[DEFAULT_UPDATE]["sha256"]
 _CT2_HOST = "Escherichia coli str. K-12 substr. MG1655"
@@ -415,6 +416,54 @@ def assets_directory(root):
     if local.exists():
         return local
     return Path(__file__).resolve().parent / "bundled_assets" / "ct2_assets_222395"
+
+
+def _import_inference_dependency(module_name, label):
+    try:
+        return importlib.import_module(module_name)
+    except ModuleNotFoundError as exc:
+        missing = exc.name or module_name
+        raise RuntimeError(
+            f"CT2 cannot find Python package '{missing}' while importing {label}. "
+            "Install requirements-ct2.txt with the same Python environment that starts "
+            "CT2 Studio, then restart it."
+        ) from exc
+    except (ImportError, OSError) as exc:
+        native_error = isinstance(exc, OSError) or getattr(exc, "winerror", None) is not None or "dll" in str(exc).lower()
+        if native_error:
+            winerror = getattr(exc, "winerror", None)
+            code = f" (WinError {winerror})" if winerror is not None else ""
+            if sys.platform == "win32" or winerror is not None or "dll" in str(exc).lower():
+                recovery = (
+                    "CT2 attempted to preload the Windows system C++ runtime. "
+                    "Install or repair the Microsoft Visual C++ x64 Redistributable, then restart CT2 Studio. "
+                    "If an Anaconda environment still fails, use a fresh Python 3.11 virtual environment "
+                    "and install requirements-ct2.txt there."
+                )
+            else:
+                recovery = (
+                    "Install requirements-ct2.txt in a Python environment compatible with your operating "
+                    "system and processor, then restart CT2 Studio."
+                )
+            raise RuntimeError(f"CT2 could not load {label}'s native libraries{code}: {exc}. {recovery}") from exc
+        raise RuntimeError(
+            f"CT2 could not import {label}: {exc}. Its Python dependencies may be incompatible. "
+            "Reinstall requirements-ct2.txt in the environment that starts CT2 Studio, then restart it."
+        ) from exc
+
+
+def load_inference_dependencies():
+    """Prepare native libraries and import CT2 dependencies only when requested."""
+    preload_windows_runtime()
+    torch = _import_inference_dependency("torch", "PyTorch")
+    transformers = _import_inference_dependency("transformers", "Transformers")
+    found_version = getattr(transformers, "__version__", "unknown")
+    if found_version != "4.51.3":
+        raise ValueError(
+            f"CT2 requires transformers==4.51.3; this Python environment has {found_version}. "
+            "Install requirements-ct2.txt in the environment that starts CT2 Studio, then restart it."
+        )
+    return torch, transformers
 
 
 def _ct2_device(torch, requested="auto"):
@@ -522,13 +571,7 @@ class CT2Adapter:
             raise ValueError("Asset manifest omits required model/tokenizer/species files.")
         os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                           TOKENIZERS_PARALLELISM="false", PYTORCH_ENABLE_MPS_FALLBACK="0")
-        try:
-            import torch
-            import transformers
-        except (ImportError, OSError) as exc:
-            raise RuntimeError("CT2 inference requires a working PyTorch installation and transformers==4.51.3. Install requirements-ct2.txt, then restart CT2 Studio.") from exc
-        if transformers.__version__ != "4.51.3":
-            raise ValueError("This checkpoint adapter requires Transformers 4.51.3.")
+        torch, transformers = load_inference_dependencies()
         torch.set_num_threads(4)
         device = _ct2_device(torch, device)
         sys.path.insert(0, str(assets))
@@ -1080,7 +1123,7 @@ import tempfile
 import traceback
 
 
-SCRIPT_VERSION = "ct2_studio_repair_v0.2.1"
+SCRIPT_VERSION = "ct2_studio_repair_v0.2.2"
 CC22_INPUT_SHA256 = "c1d805de5940574cdb01626b45903182fc0658084ccbeff40e01d290cb37c3fe"
 HISTORICAL_TWIST = {
     "source": "User-provided screenshot of the cc_22 draft; manually transcribed",

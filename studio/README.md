@@ -2,18 +2,18 @@
 
 A local chat application for CodonTransformer2. Connect your own language model, discuss a protein, generate host-conditioned coding DNA with CT2, and inspect or refine potential synthesis concerns.
 
-**Version 0.2.1 is a software preview.** Chat works with your own API connection. The matching inference code, tokenizer, and species map are included. DNA generation and refinement require the separately supplied, verified CT2 checkpoint. This download does not contain that checkpoint, and it does not substitute a simulated generator when it is missing.
+**Version 0.2.2 is a software preview.** Chat works with your own API connection. The matching inference code, tokenizer, and species map are included. DNA generation and refinement require the separately supplied, verified CT2 checkpoint. This download does not contain that checkpoint, and it does not substitute a simulated generator when it is missing.
 
-[Download CT2 Studio ZIP](https://github.com/AMIRMOHAMMAD-OSS/LCS/releases/download/studio-v0.2.1/ct2-studio-v0.2.1.zip) · [Source code](https://github.com/AMIRMOHAMMAD-OSS/LCS/tree/main/studio)
+[Download CT2 Studio ZIP](https://github.com/AMIRMOHAMMAD-OSS/LCS/releases/download/studio-v0.2.2/ct2-studio-v0.2.2.zip) · [Source code](https://github.com/AMIRMOHAMMAD-OSS/LCS/tree/main/studio)
 
 ## Start the application
 
-Install Python 3.10 or newer, download the ZIP, and extract it. Open a terminal in the extracted `ct2-studio` folder.
+Install Python 3.11, download the ZIP, and extract it. Open a terminal in the extracted `ct2-studio` folder. This section starts API chat; complete **Enable CT2 generation** below to install the local DNA model.
 
 **Windows — PowerShell:**
 
 ```powershell
-python app.py --open-browser
+py -3.11 app.py --open-browser
 ```
 
 You can also double-click `launch_windows.bat`. It uses the application's `.venv` when available, then a CT2 virtual environment, then the Windows Python launcher or `python`.
@@ -32,22 +32,24 @@ No additional Python packages are needed for the interface and API chat. Launchi
 
 ## Connect your model
 
-1. Open **Settings**.
+1. Open **Model & setup**.
 2. Select your provider and enter a model ID available to your account.
 3. Enter the provider's API key, or the address of your local model server.
-4. Choose **Test connection** to make a small model request, then start chatting. Connection tests and chat requests may use your provider's API credits.
+4. Choose **Test & connect** to make a small model request, then start chatting. Connection tests and chat requests may use your provider's API credits.
 
 | Provider | What to supply |
 | --- | --- |
 | OpenAI | An OpenAI API key and a compatible model ID |
-| Gemini | A Gemini API key and a compatible model ID |
+| Gemini | A Gemini API key; start with `gemini-3.5-flash-lite` if available to your account |
 | Anthropic | An Anthropic API key and a Claude model ID |
 | OpenAI-compatible API | The service's API base URL, key if required, and model ID |
 | Ollama | Your running Ollama server's base URL and an installed model name |
 
 **A ChatGPT subscription and OpenAI API access have separate billing.** This app uses an API key; signing into ChatGPT does not connect it. Create or manage keys through [OpenAI](https://platform.openai.com/api-keys), [Google AI Studio](https://aistudio.google.com/apikey), or [Anthropic Console](https://console.anthropic.com/).
 
-Models must follow CT2 Studio's structured decisions. Compatibility depends on the selected model and endpoint; selecting a provider does not mean every model from that provider is supported. If an OpenAI-compatible service rejects JSON schema mode, try JSON object mode or text mode in Settings. Responses are validated before any CT2 operation runs.
+The Gemini suggestion `gemini-3.5-flash-lite` was verified in a live connection during this release's preparation. It remains editable, and availability depends on your API account. A successful model-list request does not verify generation access. Use **Test & connect** to check an actual model response. HTTP 503 or timeouts can still occur during provider service or connection problems; the app now includes bounded, redacted provider error details when available.
+
+Models must follow CT2 Studio's structured decisions. Compatibility depends on the selected model and endpoint; selecting a provider does not mean every model from that provider is supported. If an OpenAI-compatible service rejects JSON schema mode, try JSON object mode or text mode in **Advanced connection options**. Responses are validated before any CT2 operation runs.
 
 ## Enable CT2 generation
 
@@ -63,7 +65,7 @@ The unchanged helper code, tokenizer, species map, and checksums are included un
 | Size | `1596499650` bytes |
 | SHA-256 | `2181e8b94eb9f969d38377855244375684415b516ce936bc1f34adf859b7673a` |
 
-The release workflow loads the actual checkpoint on CPU, observes a ModernBERT forward pass, and independently verifies that a short generated DNA sequence translates to the requested protein. This is a loading and generation smoke check, not a biological-performance benchmark or validation of every device. API-provider tests use simulated responses; use Test & connect for your own account and model.
+The release workflow loads the actual checkpoint on Linux and Windows CPU runners, observes a ModernBERT forward pass, and independently verifies that a short generated DNA sequence translates to the requested protein. This is a loading and generation smoke check, not a biological-performance benchmark or validation of every device. API-provider tests use simulated responses; use Test & connect for your own account and model.
 
 Install the checkpoint into a model folder:
 
@@ -84,19 +86,58 @@ The installer accepts either approved checkpoint hash and chooses its correspond
 
 Install inference dependencies in a virtual environment. Python 3.10–3.12 is recommended for this pinned inference environment.
 
-**Windows:**
+**Windows - CPU setup:** run this from the extracted `ct2-studio` folder. Python 3.11 must be installed. An existing `.venv` can be reused.
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements-ct2.txt
-.\.venv\Scripts\python.exe app.py --root "C:\path\to\ct2-robot" --open-browser
+& {
+    $ErrorActionPreference = "Stop"
+    if (-not (Test-Path -LiteralPath ".venv\Scripts\python.exe")) {
+        py -3.11 -m venv .venv
+        if ($LASTEXITCODE -ne 0) { throw "Python environment setup failed." }
+    }
+    .\.venv\Scripts\python.exe -m pip install --no-cache-dir torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
+    if ($LASTEXITCODE -ne 0) { throw "PyTorch installation failed." }
+    .\.venv\Scripts\python.exe -m pip install --no-cache-dir -r requirements-ct2.txt
+    if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed." }
+}
+```
+
+Download the checkpoint directly into the default model folder. This avoids keeping a second 1.60 GB checkpoint copy. The installer verifies the approved SHA-256 even when the file is already in its final location. Keep additional free disk space for the Python environment and downloads.
+
+```powershell
+& {
+    $ErrorActionPreference = "Stop"
+    $ct2Root = "$env:USERPROFILE\ct2-robot"
+    $ct2Checkpoint = "$ct2Root\checkpoints\update_000273192.ckpt"
+    New-Item -ItemType Directory -Force -Path "$ct2Root\checkpoints" | Out-Null
+    if (-not (Test-Path -LiteralPath $ct2Checkpoint) -or (Get-Item -LiteralPath $ct2Checkpoint).Length -lt 1596499650) {
+        curl.exe -fL --retry 3 -C - -o $ct2Checkpoint "https://github.com/AMIRMOHAMMAD-OSS/LCS/releases/download/ct2-model-273192/update_000273192.ckpt"
+        if ($LASTEXITCODE -ne 0) { throw "Checkpoint download failed; rerun this block to resume." }
+    }
+    .\.venv\Scripts\python.exe model_assets.py install-checkpoint --checkpoint $ct2Checkpoint --root $ct2Root
+    if ($LASTEXITCODE -ne 0) { throw "Checkpoint verification failed." }
+    .\.venv\Scripts\python.exe check_setup.py --root $ct2Root
+    if ($LASTEXITCODE -ne 0) { throw "Resolve the setup check above before starting CT2." }
+    .\.venv\Scripts\python.exe app.py --root $ct2Root --device cpu --open-browser
+}
+```
+
+`check_setup.py` verifies the inference dependencies, ModernBERT import, and checkpoint/supporting-file hashes. Add `--load-model` to also load the actual CT2 model before opening Studio.
+
+Version 0.2.2 prepares the Windows system C++ runtime before CT2 imports PyTorch. This addresses the old Anaconda runtime conflict that caused `WinError 1114` while loading `c10.dll`. The fix is included in the normal `app.py` path and `launch_windows.bat`; a separate workaround launcher is unnecessary. Missing packages and DLL initialization failures now have distinct instructions. No system DLLs are replaced.
+
+For subsequent launches:
+
+```powershell
+.\.venv\Scripts\python.exe app.py --root "$env:USERPROFILE\ct2-robot" --device cpu --open-browser
 ```
 
 **macOS or Linux:**
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements-ct2.txt
+.venv/bin/python -m pip install --no-cache-dir -r requirements-ct2.txt
+.venv/bin/python check_setup.py --root "$HOME/ct2-robot"
 .venv/bin/python app.py --root "$HOME/ct2-robot" --open-browser
 ```
 
@@ -110,7 +151,7 @@ You may set `CT2_STUDIO_ROOT` to remember the model folder. Its default is `~/ct
 
 ### Install a model bundle
 
-The checkpoint release is separate from application release `studio-v0.2.1`. Download the checkpoint and use `install-checkpoint` above. [GitHub requires each release asset to be under 2 GiB](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas); this checkpoint fits as one separate asset. Keep space for both the downloaded file and its installed copy. The installer hashes and copies the file in bounded chunks. A complete model ZIP can alternatively be installed with:
+The checkpoint release is separate from application release `studio-v0.2.2`. Download the checkpoint and use `install-checkpoint` above. [GitHub requires each release asset to be under 2 GiB](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas); this checkpoint fits as one separate asset. When installing from a different location, allow space for both the downloaded file and its installed copy. Downloading directly to `<model root>/checkpoints/update_000273192.ckpt` and passing that same path to `install-checkpoint` verifies it without making a second copy. The installer hashes and copies files in bounded chunks. A complete model ZIP can alternatively be installed with:
 
 ```bash
 python model_assets.py install --archive ct2-model.zip --root /path/to/ct2-robot
@@ -125,6 +166,19 @@ python model_assets.py export --root /path/to/ct2-robot --output ct2-model.zip
 ```
 
 The export uses the selected supported checkpoint available in that model folder. Upload the checkpoint or complete bundle to the repository's GitHub release before telling users that model downloads are available. The exporter includes verified model files; it excludes conversation logs, API keys, and generated designs.
+
+## Upgrade an existing installation
+
+1. Stop CT2 Studio with Ctrl+C in its terminal.
+2. Download the v0.2.2 ZIP and extract its `ct2-studio` contents over your existing application folder, replacing the application files. Keep the existing `.venv` directory, model folder, and saved reports. The ZIP does not contain a replacement environment or checkpoint.
+3. Run `check_setup.py` with the Python executable from that environment and the same model root used previously. On Windows:
+
+   ```powershell
+   .\.venv\Scripts\python.exe check_setup.py --root "$env:USERPROFILE\ct2-robot"
+   .\.venv\Scripts\python.exe app.py --root "$env:USERPROFILE\ct2-robot" --device cpu --open-browser
+   ```
+
+If your original model folder is elsewhere, substitute its path in both commands; do not download another checkpoint. Environments already using `torch==2.9.1` and `transformers==4.51.3` can be reused. If the check reports missing packages, follow the dependency installation commands above. Re-enter your API connection after restarting, because keys are held only in server memory.
 
 ## Try a design
 
@@ -145,7 +199,7 @@ The language model handles conversation and chooses allowed actions. CT2 generat
 
 ## Keys, data, and saved reports
 
-API keys entered in Settings are kept in the running application's memory for that browser session. They are not written to configuration files or browser storage. **Disconnect** removes the connection; stopping the app clears its in-memory connections. Closing a tab alone is not a guarantee that the server has cleared its session.
+API keys entered in **Model & setup** are kept in the running application's memory for that browser session. They are not written to configuration files or browser storage. **Disconnect** removes the connection; stopping the app clears its in-memory connections. Closing a tab alone is not a guarantee that the server has cleared its session.
 
 Conversation text, protein sequences, and relevant sequence measurements can be sent to the provider you select. Use a provider and account appropriate for your data. A local Ollama connection can keep model inference on your own computer.
 
@@ -157,6 +211,6 @@ Conversation and model-operation logs, designs, and reports are saved locally un
 python -m unittest discover -s tests -p "test_*.py"
 ```
 
-The offline tests use explicitly simulated model dependencies. They verify software behavior, not live API access, biological expression, or model performance. Use **Test connection** for your actual provider and a real CT2 run after installing the model assets.
+The offline tests use explicitly simulated model dependencies. They verify software behavior, not live API access, biological expression, or model performance. Use **Test & connect** for your actual provider and a real CT2 run after installing the model assets.
 
 To rebuild the software ZIP, run `python build_release.py`. The release builder includes only the application, documentation, tests, and other explicitly listed distribution files.

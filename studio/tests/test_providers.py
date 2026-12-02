@@ -45,12 +45,32 @@ class Opener:
         return io.BytesIO(self.raw if self.raw is not None else json.dumps(self.value).encode())
 
 
+class ErrorBody(io.BytesIO):
+    def __init__(self, value=b"", read_error=None):
+        super().__init__(value)
+        self.read_sizes = []
+        self.read_error = read_error
+
+    def read(self, size=-1):
+        self.read_sizes.append(size)
+        if self.read_error:
+            raise self.read_error
+        return super().read(size)
+
+
 class ProviderConfigTest(unittest.TestCase):
     def test_catalog_is_copied_and_has_all_providers(self):
         catalog = provider_catalog()
         self.assertEqual({x["id"] for x in catalog}, {"openai", "gemini", "anthropic", "compatible", "ollama"})
         catalog[0]["base_url"] = "tampered"
         self.assertEqual(provider_catalog()[0]["base_url"], "https://api.openai.com/v1")
+
+    def test_gemini_model_suggestion_keeps_user_choice(self):
+        gemini = next(item for item in provider_catalog() if item["id"] == "gemini")
+        self.assertEqual(gemini["default_model"], "gemini-3.5-flash-lite")
+        self.assertEqual(cfg("gemini", model="my-account-model").model, "my-account-model")
+        with self.assertRaises(ValueError):
+            cfg("gemini", model="")
 
     def test_key_is_not_public_or_repr(self):
         config = cfg()
@@ -82,6 +102,24 @@ class ProviderConfigTest(unittest.TestCase):
 
 
 class ProviderTransportTest(unittest.TestCase):
+    def http_failure(self, raw, *, provider="gemini", code=503, read_error=None):
+        body = ErrorBody(raw, read_error=read_error) if raw is not None else None
+        error = HTTPError("https://hidden-error-url.test/" + KEY, code, KEY,
+                          {"X-Private": KEY}, body)
+        opener = Opener(error=error)
+        with patch.object(error, "close", wraps=error.close) as closed:
+            with self.assertRaises(ProviderError) as caught:
+                ProviderTransport(cfg(provider), opener=opener)(PAYLOAD)
+            closed.assert_called_once()
+        self.assertEqual(len(opener.calls), 1, "A failed test must not silently retry or change models")
+        if body is not None:
+            self.assertTrue(body.closed)
+            self.assertEqual(body.read_sizes, [16_385])
+        message = str(caught.exception)
+        self.assertNotIn(KEY, message)
+        self.assertNotIn("hidden-error-url.test", message)
+        return message
+
     def test_openai_request_uses_user_model_and_header_key(self):
         opener = Opener(completion())
         result = ProviderTransport(cfg(), opener=opener)(PAYLOAD, 30)
@@ -161,6 +199,90 @@ class ProviderTransportTest(unittest.TestCase):
             ProviderTransport(cfg(), opener=Opener(error=error))(PAYLOAD)
         self.assertNotIn(KEY, str(caught.exception))
         self.assertIn("401", str(caught.exception))
+
+    def test_structured_http_errors_preserve_safe_provider_details(self):
+        cases = [
+            ("gemini", {"message": "Model is overloaded.", "status": "UNAVAILABLE", "code": 503},
+             ("Model is overloaded.", "status=UNAVAILABLE", "code=503")),
+            ("openai", {"message": "Please check API quota.", "type": "insufficient_quota", "code": "quota_exceeded"},
+             ("Please check API quota.", "type=insufficient_quota", "code=quota_exceeded")),
+            ("anthropic", {"message": "Overloaded", "type": "overloaded_error"},
+             ("Overloaded", "type=overloaded_error")),
+        ]
+        for provider, fields, expected in cases:
+            with self.subTest(provider=provider):
+                raw = json.dumps({"error": fields, "ignored": KEY}).encode()
+                message = self.http_failure(raw, provider=provider)
+                for text in expected:
+                    self.assertIn(text, message)
+                self.assertIn("temporarily unavailable", message)
+                self.assertIn("another model available in your API account", message)
+
+    def test_http_error_redacts_json_decoded_keys_and_ignores_urls(self):
+        encoded_key = "".join("\\u%04x" % ord(c) for c in KEY)
+        raw = ('{"error":{"message":"Unavailable ' + encoded_key +
+               ' https://private-link.test/?key=' + encoded_key +
+               '","status":"' + encoded_key + '","type":"' + encoded_key +
+               '","code":"' + encoded_key + '","url":"https://ignored-field.test/' +
+               encoded_key + '"},"headers":{"Authorization":"' + encoded_key + '"}}').encode()
+        message = self.http_failure(raw)
+        self.assertIn("Unavailable [redacted]", message)
+        self.assertIn("[URL omitted]", message)
+        self.assertIn("status=[redacted]", message)
+        self.assertIn("type=[redacted]", message)
+        self.assertIn("code=[redacted]", message)
+        for hidden in ("private-link.test", "ignored-field.test", "Authorization", encoded_key):
+            self.assertNotIn(hidden, message)
+
+    def test_http_error_redacts_before_display_truncation(self):
+        for fields in ({"message": "x" * 500 + KEY + "y" * 100},
+                       {"type": "x" * 75 + KEY + "y" * 100}):
+            with self.subTest(field=next(iter(fields))):
+                message = self.http_failure(json.dumps({"error": fields}).encode())
+                self.assertNotIn(KEY[:5], message)
+                detail = message.split("Provider details: ", 1)[1]
+                self.assertLessEqual(len(detail), 515)
+        message = self.http_failure(json.dumps({"error": {"message": "x" * 500 + KEY + "y" * 100}}).encode())
+        self.assertIn("[redacted]", message)
+        self.assertTrue(message.endswith("..."))
+
+    def test_http_error_ignores_non_json_html_oversize_and_invalid_fields(self):
+        cases = [
+            None, b"", b"not JSON", b"\xff", b"null", b"[]", b'{"error":null}',
+            ("<html>" + KEY + "</html>").encode(),
+            json.dumps({"error": {"message": "<html>" + KEY + "</html>"}}).encode(),
+            json.dumps({"error": {"message": None, "status": [], "type": {}, "code": True}}).encode(),
+            json.dumps({"error": {"message": "x" * 16_384 + KEY}}).encode(),
+            ("[" * 2000 + "0" + "]" * 2000).encode(),
+        ]
+        for raw in cases:
+            with self.subTest(raw_length=None if raw is None else len(raw)):
+                message = self.http_failure(raw)
+                self.assertNotIn("Provider details:", message)
+                self.assertNotIn("<html>", message)
+
+    def test_http_error_body_read_failure_still_closes_and_keeps_status(self):
+        message = self.http_failure(b"", read_error=OSError(KEY), code=401)
+        self.assertIn("HTTP 401", message)
+        self.assertIn("Check your API key", message)
+        self.assertNotIn("Provider details:", message)
+
+    def test_http_error_normalizes_control_characters(self):
+        raw = json.dumps({"error": {"message": "Too\nmany\trequests\x00now", "status": " UNAVAILABLE "}}).encode()
+        message = self.http_failure(raw)
+        self.assertIn("Too many requests now", message)
+        self.assertNotIn("\n", message)
+        self.assertNotIn("\x00", message)
+
+    def test_timeout_advice_is_specific_and_does_not_retry(self):
+        for error in (TimeoutError(KEY), URLError(TimeoutError(KEY))):
+            with self.subTest(error=type(error).__name__):
+                opener = Opener(error=error)
+                with self.assertRaises(ProviderError) as caught:
+                    ProviderTransport(cfg(), opener=opener)(PAYLOAD)
+                self.assertIn("timed out", str(caught.exception))
+                self.assertNotIn(KEY, str(caught.exception))
+                self.assertEqual(len(opener.calls), 1)
 
     def test_connection_errors_are_sanitized(self):
         for error in (URLError(KEY), TimeoutError(KEY), OSError(KEY)):
