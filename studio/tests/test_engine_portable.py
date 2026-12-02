@@ -66,7 +66,7 @@ class PortableEngineTests(unittest.TestCase):
         fake = FakeAdapter(self.root)
         with patch.object(core, "CT2Adapter", return_value=fake) as adapter:
             self.assertIs(engine._get_adapter(DEFAULT_HOST, None), fake)
-            adapter.assert_called_once_with(self.root, device="cuda")
+            adapter.assert_called_once_with(self.root.resolve(), device="cuda")
 
     def test_missing_assets_never_generate_fake_dna(self):
         with self.assertRaisesRegex(FileNotFoundError, "CT2 model weights or assets"):
@@ -93,7 +93,7 @@ class PortableEngineTests(unittest.TestCase):
         fresh = self.root / "custom_install"
         explicit = fresh / "ct2_assets_222395"
         explicit.mkdir(parents=True)
-        self.assertEqual(core.assets_directory(fresh), explicit)
+        self.assertEqual(core.assets_directory(fresh), explicit.resolve())
         engine = Engine(fresh, fresh / "outputs")
         with self.assertRaises(FileNotFoundError):
             engine.resolve_host("E. coli")
