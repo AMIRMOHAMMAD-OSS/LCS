@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import errno
 from datetime import datetime, timezone
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +17,7 @@ from pathlib import Path
 import queue
 import re
 import secrets
+import socket
 import threading
 import time
 from urllib.parse import parse_qs, urlparse
@@ -29,7 +31,7 @@ import ct2_core as core
 from images import IMAGE_ONLY_PROMPT, MAX_CHAT_BODY_BYTES, attachment_metadata, normalize_attachments
 from providers import ProviderConfig, ProviderError, ProviderTransport, provider_catalog, test_connection
 
-VERSION = "0.2.4"
+VERSION = "0.2.5"
 DEFAULT_HOST = {"name": "Escherichia coli str. K-12 substr. MG1655", "id": 7917}
 EGFP = "MVSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTTGKLPVPWPTLVTTLTYGVQCFSRYPDHMKQHDFFKSAMPEGYVQERTIFFKDDGNYKTRAEVKFEGDTLVNRIELKGIDFKEDGNILGHKLEYNYNSHNVYIMADKQKNGIKVNFKIRHNIEDGSVQLADHYQQNTPIGDGPVLLPDNHYLSTQSALSKDPNEKRDHMVLLEFVTAAGITLGMDELYK"
 ISSUE_NAMES = {"homopolymer": "long runs of one nucleotide", "direct_repeat": "repeated DNA segments",
@@ -473,7 +475,14 @@ class Service:
 
 class LocalServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
+    allow_reuse_port = False
+
+    def server_bind(self):
+        # On Windows SO_REUSEADDR lets a second process bind a live listener's port.
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def __init__(self, address, service, web_root=None, preview=False):
         self.service = service
@@ -594,6 +603,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             path = urlparse(self.path).path
+            client_version = self.headers.get("X-Robot-Client-Version")
+            browser_call = self.headers.get("Sec-Fetch-Mode") is not None
+            if path != "/api/settings/clear" and (browser_call or client_version is not None) and client_version != VERSION:
+                self._send({"error": f"The running server is v{VERSION}. Refresh this tab to load its matching interface, then send again."}, 409)
+                return
             count = int(self.headers.get("Content-Length", "0"))
             limit = MAX_CHAT_BODY_BYTES if path == "/api/message" else 70000
             if not 0 < count <= limit or "application/json" not in self.headers.get("Content-Type", ""):
@@ -635,8 +649,17 @@ def main():
     try:
         server = LocalServer(("127.0.0.1", args.port), service)
     except OSError as exc:
-        raise SystemExit(f"Could not open local port {args.port}: {exc}. Another CodonTransformer Robot instance may already be running.")
-    print(f"\nCodonTransformer Robot is serving at http://127.0.0.1:{args.port}\nKeep this terminal open during the demo. Press Ctrl+C to stop.\n", flush=True)
+        winerror = getattr(exc, "winerror", None)
+        if exc.errno == errno.EADDRINUSE or winerror == 10048:
+            reason = f"Local port {args.port} is already in use."
+        elif winerror == 10013:
+            reason = f"Windows denied access to local port {args.port}. Another process may be using it."
+        else:
+            raise SystemExit(f"Could not open local port {args.port}: {exc}") from None
+        raise SystemExit(f"{reason} CodonTransformer Robot v{VERSION} did not start. "
+                         "If Robot is open, press Ctrl+C in its launch terminal, then run the launch command again. "
+                         "If another application uses this port, choose a different port with --port.") from None
+    print(f"\nCodonTransformer Robot v{VERSION} is serving at http://127.0.0.1:{args.port}\nKeep this terminal open during the demo. Press Ctrl+C to stop.\n", flush=True)
     if args.open_browser:
         import webbrowser
         webbrowser.open(f"http://127.0.0.1:{args.port}")

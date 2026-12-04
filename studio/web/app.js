@@ -2,6 +2,7 @@
 
 (() => {
   const $ = (id) => document.getElementById(id);
+  const CLIENT_VERSION = "0.2.5";
   const DEFAULT_HOST = {name: "Escherichia coli str. K-12 substr. MG1655", id: 7917};
   const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
   const MAX_IMAGES = 3, MAX_IMAGE_BYTES = 5 * 1024 * 1024, MAX_IMAGE_TOTAL = 10 * 1024 * 1024;
@@ -77,7 +78,7 @@
     ui.toastTimer = setTimeout(() => { $("toast").hidden = true; }, 3500);
   }
   function showError(message) {
-    if (!message || message === ui.dismissedError) {
+    if (!message || message === ui.dismissedError || (ui.health && !clientMatchesServer())) {
       $("error-banner").hidden = true;
       return;
     }
@@ -85,14 +86,22 @@
     $("error-banner").hidden = false;
   }
   async function api(path, options = {}) {
+    if (options.method === "POST" && path !== "/api/settings/clear") {
+      // The server can restart between opening this page and sending a message.
+      ui.health = await api("/api/health");
+      if (!clientMatchesServer()) {
+        renderConnection();
+        throw new Error("The page and the running server use different versions.");
+      }
+    }
     const {timeoutMs = 20000, ...fetchOptions} = options;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const response = await fetch(path, {
         credentials: "same-origin", cache: "no-store", signal: controller.signal,
-        headers: {"Content-Type": "application/json", ...(fetchOptions.headers || {})},
         ...fetchOptions,
+        headers: {"Content-Type": "application/json", "X-Robot-Client-Version": CLIENT_VERSION, ...(fetchOptions.headers || {})},
       });
       const raw = await response.text();
       let value;
@@ -119,10 +128,11 @@
     }
   }
   function isBusy() { return ui.sending || Boolean(ui.state?.busy); }
+  function clientMatchesServer() { return ui.health?.version === CLIENT_VERSION; }
   function llmConfigured() { return Boolean(ui.settings?.connection?.configured || ui.health?.llm?.configured); }
   function ct2Ready() { return Boolean(ui.health?.ct2?.ready ?? ui.settings?.ct2?.ready); }
   function setControlStates() {
-    const busy = isBusy();
+    const busy = isBusy() || !clientMatchesServer();
     const chatReady = llmConfigured();
     const designReady = chatReady && ct2Ready();
     $("send-button").disabled = busy || ui.readingImages || ui.settingsBusy || !chatReady || (!$("message-input").value.trim() && !ui.pendingImages.length);
@@ -488,7 +498,7 @@
     } finally { ui.pollActive = false; }
   }
   async function sendMessage(text) {
-    if (isBusy() || ui.readingImages || ui.settingsBusy || (!text.trim() && !ui.pendingImages.length)) return;
+    if (!clientMatchesServer() || isBusy() || ui.readingImages || ui.settingsBusy || (!text.trim() && !ui.pendingImages.length)) return;
     if (!llmConfigured()) { openSettings(); return; }
     const epoch = ui.attachmentEpoch;
     const retryEpoch = ui.retryEpoch;
@@ -504,7 +514,7 @@
     } catch (error) { showError(error.message); } finally { ui.sending = false; setControlStates(); }
   }
   async function action(name, designId) {
-    if (isBusy()) return;
+    if (!clientMatchesServer() || isBusy()) return;
     if (name === "new_chat") { clearPendingImages(); clearRetryHistory(); }
     if ((name === "example" || name === "refine") && (!llmConfigured() || !ct2Ready())) { openSettings(); return; }
     ui.sending = true; ui.dismissedError = ""; setControlStates();
@@ -573,7 +583,7 @@
     return payload;
   }
   async function resendMessage(message) {
-    if (isBusy() || ui.readingImages || ui.settingsBusy) return;
+    if (!clientMatchesServer() || isBusy() || ui.readingImages || ui.settingsBusy) return;
     if (!llmConfigured()) { openSettings(); return; }
     const retryEpoch = ui.retryEpoch;
     try {
@@ -674,14 +684,21 @@
     finally { if (epoch === ui.attachmentEpoch) { ui.readingImages = false; renderPendingImages(); } }
   }
   function renderConnection() {
-    const configured = ui.connected && llmConfigured();
+    const compatible = clientMatchesServer();
+    const mismatch = Boolean(ui.health && !compatible);
+    $("version-notice").hidden = !mismatch;
+    if (mismatch) {
+      $("version-details").textContent = `This page is v${CLIENT_VERSION}. The local server reports ${ui.health.version ? "v" + ui.health.version : "an unknown version"}. Refresh the page. If the versions still differ, press Ctrl+C in the server terminal, launch CodonTransformer Robot again, and refresh.`;
+      $("error-banner").hidden = true;
+    }
+    const configured = compatible && ui.connected && llmConfigured();
     const ready = configured && ct2Ready();
     $("connection-dot").className = `connection-dot ${ready ? "ready" : ui.connected ? "partial" : "offline"}`;
-    $("connection-label").textContent = !ui.connected ? "Workspace offline" : ready ? "Ready to design" : configured ? "Chat ready · Add CT2" : "Connect your AI";
+    $("connection-label").textContent = mismatch ? "Version mismatch" : !ui.connected ? "Workspace offline" : !compatible ? "Checking version" : ready ? "Ready to design" : configured ? "Chat ready · Add CT2" : "Connect your AI";
     const connection = ui.settings?.connection;
     $("sidebar-model").textContent = connection?.configured ? connection.model : "Connect your own AI";
     $("sidebar-model").title = connection?.configured ? connection.model : "";
-    $("setup-notice").hidden = ready || !ui.connected;
+    $("setup-notice").hidden = ready || !ui.connected || !compatible;
     $("setup-notice-title").textContent = configured ? "Chat is ready. Add CT2 to design sequences." : "Bring your own AI model";
     $("setup-notice-text").textContent = configured ? "Connect your CT2 checkpoint and assets in setup. You can already ask questions using your selected assistant." : "Connect an API account or a local model to get started. Your connection is used only in this browser session.";
     setControlStates();
@@ -792,7 +809,7 @@
     try {
       ui.settings = await api("/api/settings");
       renderConnection(); renderCT2Setup();
-      if (autoOpen && !ui.setupShown && !ui.settings.connection?.configured) {
+      if (autoOpen && clientMatchesServer() && !ui.setupShown && !ui.settings.connection?.configured) {
         ui.setupShown = true; fillSettings(); $("settings-dialog").showModal();
       }
     } catch (error) {
@@ -801,6 +818,7 @@
     }
   }
   async function openSettings() {
+    if (!clientMatchesServer()) return;
     if (isBusy()) { toast("Let the current request finish before changing your model."); return; }
     ui.setupShown = true;
     $("health-dialog").close();
@@ -973,6 +991,6 @@
   });
   setInterval(updateJob, 1000);
   updateHostUI(); autosize();
-  // Establish one browser session before issuing parallel settings/status requests.
-  (async () => { await pollState(); await Promise.allSettled([refreshHealth(), loadSettings(true)]); })();
+  // Establish the session and verify its server before prompting for a provider.
+  (async () => { await pollState(); await refreshHealth(); await loadSettings(true); })();
 })();

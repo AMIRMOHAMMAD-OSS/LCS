@@ -8,9 +8,9 @@ The application is named **CodonTransformer Robot**; **CT2** remains the DNA inf
 
 The official project logo is included unchanged. See [logo source and attribution](THIRD_PARTY_NOTICES.md).
 
-**Version 0.2.4 is a software preview.** Chat works with your own API connection and supports screenshots with an image-capable model. The matching inference code, tokenizer, and species map are included. DNA generation and refinement require the separately supplied, verified CT2 checkpoint. This download does not contain that checkpoint, and it does not substitute a simulated generator when it is missing.
+**Version 0.2.5 is a software preview.** Chat works with your own API connection and supports screenshots with an image-capable model. The matching inference code, tokenizer, and species map are included. DNA generation and refinement require the separately supplied, verified CT2 checkpoint. This download does not contain that checkpoint, and it does not substitute a simulated generator when it is missing.
 
-[Download CodonTransformer Robot ZIP](https://github.com/AMIRMOHAMMAD-OSS/LCS/releases/download/studio-v0.2.4/ct2-studio-v0.2.4.zip) · [Source code](https://github.com/AMIRMOHAMMAD-OSS/LCS/tree/main/studio)
+[Download CodonTransformer Robot ZIP](https://github.com/AMIRMOHAMMAD-OSS/LCS/releases/download/studio-v0.2.5/ct2-studio-v0.2.5.zip) · [Source code](https://github.com/AMIRMOHAMMAD-OSS/LCS/tree/main/studio)
 
 ## Start the application
 
@@ -179,7 +179,7 @@ You may set `CT2_STUDIO_ROOT` to remember the model folder. Its default is `~/ct
 
 ### Install a model bundle
 
-The checkpoint release is separate from application release `studio-v0.2.4`. Download the checkpoint and use `install-checkpoint` above. [GitHub requires each release asset to be under 2 GiB](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas); this checkpoint fits as one separate asset. When installing from a different location, allow space for both the downloaded file and its installed copy. Downloading directly to `<model root>/checkpoints/update_000273192.ckpt` and passing that same path to `install-checkpoint` verifies it without making a second copy. The installer hashes and copies files in bounded chunks. A complete model ZIP can alternatively be installed with:
+The checkpoint release is separate from application release `studio-v0.2.5`. Download the checkpoint and use `install-checkpoint` above. [GitHub requires each release asset to be under 2 GiB](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas); this checkpoint fits as one separate asset. When installing from a different location, allow space for both the downloaded file and its installed copy. Downloading directly to `<model root>/checkpoints/update_000273192.ckpt` and passing that same path to `install-checkpoint` verifies it without making a second copy. The installer hashes and copies files in bounded chunks. A complete model ZIP can alternatively be installed with:
 
 ```bash
 python model_assets.py install --archive ct2-model.zip --root /path/to/ct2-robot
@@ -197,8 +197,8 @@ The export uses the selected supported checkpoint available in that model folder
 
 ## Upgrade an existing installation
 
-1. Stop CodonTransformer Robot with Ctrl+C in its terminal.
-2. Download the v0.2.4 ZIP and extract its `ct2-studio` contents over your existing application folder, replacing the application files. Keep the existing `.venv` directory, model folder, and saved reports. The ZIP does not contain a replacement environment or checkpoint.
+1. Press Ctrl+C in the terminal that launched CodonTransformer Robot and wait for the shell prompt. Closing the browser leaves the Python server running.
+2. Download the v0.2.5 ZIP and extract its `ct2-studio` contents over your existing application folder, replacing the application files. Keep the existing `.venv` directory, model folder, and saved reports. The ZIP does not contain a replacement environment or checkpoint.
 3. Run `check_setup.py` with the Python executable from that environment and the same model root used previously. On Windows:
 
    ```powershell
@@ -207,6 +207,32 @@ The export uses the selected supported checkpoint available in that model folder
    ```
 
 If your original model folder is elsewhere, substitute its path in both commands; do not download another checkpoint. Environments already using `torch==2.9.1` and `transformers==4.51.3` can be reused. If the check reports missing packages, follow the dependency installation commands above. Re-enter your API connection after restarting, because keys are held only in server memory.
+
+For a Windows installation under `$env:USERPROFILE\CT2-Studio`, the PowerShell block below checks that the default port is free, verifies the release ZIP, and starts the new server with the existing environment and model folder.
+
+```powershell
+& {
+    $ErrorActionPreference = 'Stop'
+    $root = Join-Path $env:USERPROFILE 'CT2-Studio'
+    $app = Join-Path $root 'ct2-studio'
+    $py = Join-Path $app '.venv\Scripts\python.exe'
+    if (-not (Test-Path -LiteralPath $py -PathType Leaf)) { throw "Python environment missing at $py" }
+    if ([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port -contains 11436) {
+        throw 'Port 11436 is still in use. Stop the previous Robot in its terminal, then run this block again.'
+    }
+    $file = 'ct2-studio-v0.2.5.zip'
+    $url = "https://github.com/AMIRMOHAMMAD-OSS/LCS/releases/download/studio-v0.2.5/$file"
+    $zip = Join-Path $env:TEMP $file
+    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
+    Invoke-WebRequest -UseBasicParsing -Uri "${url}.sha256" -OutFile "${zip}.sha256"
+    $checksum = ((Get-Content -Raw -LiteralPath "${zip}.sha256").Trim() -split "\s+")[0]
+    if ($checksum -notmatch '^[0-9a-fA-F]{64}$' -or (Get-FileHash -LiteralPath $zip).Hash -ne $checksum) { throw 'Release checksum mismatch.' }
+    Expand-Archive -LiteralPath $zip -DestinationPath $root -Force
+    & $py (Join-Path $app 'app.py') --root (Join-Path $root 'model') --device cpu --open-browser
+}
+```
+
+The startup line prints the running version. From a second PowerShell window you can also run `(Invoke-RestMethod 'http://127.0.0.1:11436/api/health').version`. For this release it should print `0.2.5`. Reload the browser after restarting the server.
 
 ## Try a design
 

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta
 import hashlib
 from pathlib import Path
 import stat
 import zipfile
 
-VERSION = "0.2.4"
+VERSION = "0.2.5"
 FILES = (
     "app.py", "conversation.py", "engine.py", "ct2_core.py", "providers.py", "checkpoint_registry.py",
     "model_assets.py", "windows_runtime.py", "check_setup.py", "images.py", "build_release.py", "README.md", "RELEASE_NOTES.md", "LICENSE",
@@ -35,6 +36,13 @@ def build(output: Path, source: Path | None = None):
     if missing:
         raise ValueError("Release files are missing: " + ", ".join(missing))
     archive_path = output / f"ct2-studio-v{VERSION}.zip"
+    # ZIP timestamps have two-second resolution. Give every published version
+    # a distinct tick so an overlay install invalidates timestamp-based .pyc files.
+    major, minor, patch = map(int, VERSION.split("."))
+    if not (0 <= minor < 1000 and 0 <= patch < 1000 and major >= 0):
+        raise ValueError("Release version cannot be represented as a ZIP timestamp")
+    release_number = (major * 1000 + minor) * 1000 + patch
+    timestamp = (datetime(2000, 1, 1) + timedelta(seconds=2 * release_number)).timetuple()[:6]
     manifest_lines = []
     with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for name in sorted(set(names)):
@@ -43,13 +51,13 @@ def build(output: Path, source: Path | None = None):
                 raise ValueError("Release source must be a regular file: " + name)
             data = path.read_bytes()
             manifest_lines.append(hashlib.sha256(data).hexdigest() + "  " + name)
-            info = zipfile.ZipInfo("ct2-studio/" + name, (1980, 1, 1, 0, 0, 0))
+            info = zipfile.ZipInfo("ct2-studio/" + name, timestamp)
             info.compress_type = zipfile.ZIP_DEFLATED
             info.create_system = 3
             permissions = 0o755 if name.endswith(".sh") else 0o644
             info.external_attr = (stat.S_IFREG | permissions) << 16
             archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
-        info = zipfile.ZipInfo("ct2-studio/SHA256SUMS", (1980, 1, 1, 0, 0, 0))
+        info = zipfile.ZipInfo("ct2-studio/SHA256SUMS", timestamp)
         info.create_system = 3
         info.external_attr = (stat.S_IFREG | 0o644) << 16
         archive.writestr(info, "\n".join(manifest_lines) + "\n", compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)

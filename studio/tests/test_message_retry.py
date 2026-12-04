@@ -35,11 +35,14 @@ const node = () => ({value: "", textContent: "", hidden: false, disabled: false,
   append() {}, replaceChildren() {}, setAttribute() {}, querySelectorAll() { return []; },
   focus() {}, close() {}, showModal() {}, addEventListener() {}});
 const document = {getElementById(id) { if (!nodes.has(id)) nodes.set(id, node()); return nodes.get(id); }};
-const context = {console, document, setTimeout() { return 0; }, clearTimeout() {},
+const context = {console, document, AbortController, setTimeout() { return 0; }, clearTimeout() {},
   requestAnimationFrame(fn) { fn(); }, FileReader: {LOADING: 1},
   errors: [], settingsOpened: 0};
 vm.createContext(context);
 vm.runInContext(source.slice(0, bootstrap) + `
+  const realApi = api;
+  const realRenderConnection = renderConnection;
+  renderHealthDialog = () => {};
   updateHostUI = renderMessages = updateOverview = resetOverview = updateJob =
     setControlStates = scrollToBottom = autosize = renderPendingImages =
     renderConnection = fillSettings = renderCT2Setup = schedulePoll = () => {};
@@ -51,7 +54,8 @@ vm.runInContext(source.slice(0, bootstrap) + `
   settingsBusy = (value) => { ui.settingsBusy = value; };
   globalThis.h = {ui, buildResendPayload, rememberMessageRequest, clearRetryHistory,
     resendMessage, sendMessage, action, disconnectProvider, acceptSnapshot,
-    setApi(impl) { api = impl; }};
+    clientVersion: CLIENT_VERSION, restoreApi() { api = realApi; },
+    renderConnection: realRenderConnection, setApi(impl) { api = impl; }};
 })();`, context, {filename: "app.js"});
 const h = context.h;
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -65,12 +69,38 @@ const reset = () => {
   h.clearRetryHistory(); h.ui.sending = false; h.ui.settingsBusy = false;
   h.ui.readingImages = false; h.ui.pendingImages = []; h.ui.state = snapshot([]);
   h.ui.currentConversationId = "session-a"; h.ui.preferredHost = {name: "Current host", id: 8};
-  h.ui.settings = {connection: {configured: true}}; h.ui.health = {ct2: {ready: true}};
+  h.ui.settings = {connection: {configured: true}}; h.ui.health = {version: h.clientVersion, ct2: {ready: true}};
   h.ui.imageReaders.clear(); context.errors.length = 0;
   document.getElementById("message-input").value = "Unsent composer draft";
 };
 
 (async () => {
+  reset();
+  let prematurePosts = 0;
+  h.setApi(async () => { prematurePosts++; });
+  for (const health of [null, {version: "0.2.3"}, {}]) {
+    h.ui.health = health;
+    await h.sendMessage("hello");
+    await h.resendMessage(message("a", "hello"));
+    await h.action("new_chat");
+  }
+  assert.equal(prematurePosts, 0, "No request may start before a compatible health result");
+  h.ui.health = {version: "0.2.3"};
+  h.renderConnection();
+  assert.equal(document.getElementById("version-notice").hidden, false);
+  assert.ok(document.getElementById("version-details").textContent.includes(h.clientVersion));
+  assert.match(document.getElementById("version-details").textContent, /0\.2\.3.*Ctrl\+C/);
+  assert.equal(document.getElementById("connection-label").textContent, "Version mismatch");
+  assert.equal(document.getElementById("setup-notice").hidden, true);
+  reset(); h.restoreApi();
+  const traffic = [];
+  context.fetch = async (path, options) => {
+    traffic.push([path, options.method || "GET"]);
+    return {ok: true, text: async () => JSON.stringify({version: "0.2.3"})};
+  };
+  await h.sendMessage("open tab, replaced server");
+  assert.deepEqual(traffic, [["/api/health", "GET"]], "A downgraded server receives no message body");
+  assert.equal(document.getElementById("message-input").value, "Unsent composer draft");
   reset();
   const text = "Please explain this.\n\nKeep this exact spacing.";
   assert.deepEqual(plain(h.buildResendPayload(message("text", text), undefined, "Current host")),

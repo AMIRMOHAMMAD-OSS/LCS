@@ -8,9 +8,9 @@ A local conversation workspace for protein-to-DNA design. Connect your own OpenA
 
 CodonTransformer Robot is the application name; CT2 is its DNA inference model. Downloads and installation folders keep the existing `ct2-studio` filenames for compatibility.
 
-**[Download CodonTransformer Robot v0.2.4](https://github.com/AMIRMOHAMMAD-OSS/LCS/releases/download/studio-v0.2.4/ct2-studio-v0.2.4.zip)** | **[Setup instructions](studio/README.md)** | **[Source](studio/)**
+**[Download CodonTransformer Robot v0.2.5](https://github.com/AMIRMOHAMMAD-OSS/LCS/releases/download/studio-v0.2.5/ct2-studio-v0.2.5.zip)** | **[Setup instructions](studio/README.md)** | **[Source](studio/)**
 
-Version 0.2.4 identifies the selected AI provider when a connection fails during chat or repair, and gives the assistant the last operation and actual CT2 load state. Recognized connection drops receive at most one automatic retry; HTTP errors (including authentication and quota errors), certificate failures, permanent DNS failures, timeouts, and unknown failures are not retried. CT2 runs inside the local application process. Screenshots, the Windows/Anaconda PyTorch runtime fix, and the local setup check remain included.
+Version 0.2.5 checks that the browser and the running application have the same version before a new request. If an older process is still serving after an upgrade, the page shows both versions and how to restart. Windows launches also check that the port is available.
 
 Gemini suggests `gemini-3.5-flash-lite`; use **Model & setup > Test & connect** to verify access with your own API key. Model IDs remain editable, and provider service availability is outside the app's control.
 

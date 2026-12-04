@@ -152,6 +152,23 @@ class AppTests(unittest.TestCase):
                 raise
             self.assertIn("session_id", state)
             self.sid = state["session_id"]
+            with client.open(base + "/api/health") as response:
+                version = json.load(response)["version"]
+            with client.open(base + "/app.js") as response:
+                self.assertIn(f'const CLIENT_VERSION = "{version}";', response.read().decode())
+            for supplied in (None, "0.2.3", version):
+                headers = {"Content-Type": "application/json", "Sec-Fetch-Mode": "cors"}
+                if supplied:
+                    headers["X-Robot-Client-Version"] = supplied
+                request = Request(base + "/api/action", data=b'{"action":"new_chat"}', headers=headers)
+                if supplied == version:
+                    with client.open(request) as response:
+                        self.assertEqual(response.status, 200)
+                else:
+                    with self.assertRaises(HTTPError) as conflict:
+                        client.open(request)
+                    self.assertEqual(conflict.exception.code, 409)
+                    self.assertIn("Refresh this tab", json.load(conflict.exception)["error"])
             with client.open(base + "/codontransformer-logo.png") as response:
                 self.assertEqual(response.headers["Content-Type"], "image/png")
                 expected_logo = (Path(__file__).resolve().parents[1] / "web" / "codontransformer-logo.png").read_bytes()
