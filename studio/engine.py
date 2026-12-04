@@ -23,7 +23,7 @@ import ct2_core as core
 
 DEFAULT_HOST = {"name": core._CT2_HOST, "id": 7917}
 AMINO_ACIDS = frozenset("ACDEFGHIKLMNPQRSTVWY")
-VERSION = "ct2-studio-public-demo-0.2.5"
+VERSION = "ct2-studio-public-demo-0.2.6"
 K12_ALIASES = frozenset({
     "ecoli", "escherichiacoli", "k12", "mg1655", "ecolik12", "escherichiacolik12",
     "ecolik12mg1655", "escherichiacolik12mg1655",

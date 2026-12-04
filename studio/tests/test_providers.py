@@ -1,6 +1,7 @@
 """Offline provider tests: request contracts, user-key isolation and failures."""
 import base64
 import errno
+from email.utils import formatdate
 from http.client import IncompleteRead, RemoteDisconnected
 import io
 import json
@@ -144,13 +145,13 @@ class ProviderTransportTest(unittest.TestCase):
     def http_failure(self, raw, *, provider="gemini", code=503, read_error=None):
         body = ErrorBody(raw, read_error=read_error) if raw is not None else None
         error = HTTPError("https://hidden-error-url.test/" + KEY, code, KEY,
-                          {"X-Private": KEY}, body)
+                          {"X-Private": KEY, "Retry-After": "3600"}, body)
         opener = Opener(error=error)
         with patch.object(error, "close", wraps=error.close) as closed:
             with self.assertRaises(ProviderError) as caught:
                 ProviderTransport(cfg(provider), opener=opener)(PAYLOAD)
             closed.assert_called_once()
-        self.assertEqual(len(opener.calls), 1, "A failed test must not silently retry or change models")
+        self.assertEqual(len(opener.calls), 1, "A long Retry-After must not trigger another request")
         if body is not None:
             self.assertTrue(body.closed)
             self.assertEqual(body.read_sizes, [16_385])
@@ -290,7 +291,7 @@ class ProviderTransportTest(unittest.TestCase):
             with self.subTest(code=code):
                 raw = json.dumps({"error": {"message": picture["name"] + " " + picture["data_base64"] + " " + KEY}}).encode()
                 stream = ErrorBody(raw)
-                error = HTTPError("https://example.test/" + KEY, code, KEY, {}, stream)
+                error = HTTPError("https://example.test/" + KEY, code, KEY, {"Retry-After": "3600"}, stream)
                 transport = ProviderTransport(cfg("gemini"), opener=Opener(error=error))
                 with self.assertRaises(ProviderError) as caught:
                     transport(image_payload(picture))
@@ -438,7 +439,7 @@ class ProviderTransportTest(unittest.TestCase):
         self.assertIn("Check your API key", message)
         self.assertNotIn("Provider details:", message)
 
-    def test_incomplete_http_error_body_keeps_http_status_without_retry(self):
+    def test_incomplete_http_error_body_keeps_status_and_honors_long_retry_after(self):
         with patch("providers.time.sleep") as sleep:
             message = self.http_failure(b"", read_error=IncompleteRead(KEY.encode(), 100), code=503)
         sleep.assert_not_called()
@@ -557,8 +558,102 @@ class ProviderTransportTest(unittest.TestCase):
                 self.assertNotIn(KEY, repr(caught.exception))
                 self.assertNotIn("local", str(caught.exception).lower())
 
-    def test_http_and_malformed_responses_never_retry(self):
-        for status in (400, 401, 403, 404, 429, 503):
+    def test_503_retries_same_request_within_original_timeout(self):
+        bodies = [ErrorBody(b'{}'), ErrorBody(b'{}')]
+        errors = [HTTPError("https://example.test", 503, "Unavailable", {}, body) for body in bodies]
+        opener = SequenceOpener(*errors, completion())
+        now = [100.0]
+        waits = []
+
+        def advance(seconds):
+            self.assertTrue(bodies[len(waits)].closed, "Close the HTTP response before sleeping")
+            waits.append(seconds)
+            now[0] += seconds
+
+        with patch("providers.time.monotonic", side_effect=lambda: now[0]), patch("providers.time.sleep", side_effect=advance):
+            result = ProviderTransport(cfg("gemini"), opener=opener)(PAYLOAD, 30)
+        self.assertEqual(json.loads(result["message"]["content"]), {"status": "ok"})
+        self.assertEqual(len(opener.calls), 3)
+        self.assertEqual(len(waits), 2)
+        self.assertTrue(1 <= waits[0] <= 1.25)
+        self.assertTrue(2 <= waits[1] <= 2.25)
+        for request, _ in opener.calls:
+            self.assertIs(request, opener.calls[0][0])
+        self.assertAlmostEqual(opener.calls[1][1], 30 - waits[0])
+        self.assertAlmostEqual(opener.calls[2][1], 30 - sum(waits))
+        self.assertTrue(all(response.closed for response in opener.responses))
+
+    def test_persistent_503_exhausts_three_attempts_and_redacts_reflected_image_and_key(self):
+        picture = screenshot(name="chart.png")
+        leaked = f"{KEY} {picture['name']} {picture['data_base64']}"
+        bodies = [ErrorBody(json.dumps({"error": {"message": leaked}}).encode()) for _ in range(3)]
+        opener = SequenceOpener(*(HTTPError("https://example.test/" + KEY, 503, KEY, {}, body) for body in bodies))
+        with patch("providers.time.sleep") as sleep, self.assertRaises(ProviderError) as caught:
+            ProviderTransport(cfg("gemini"), opener=opener)(image_payload(picture, text="Describe the chart."))
+        self.assertEqual(len(opener.calls), 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertTrue(all(body.closed for body in bodies))
+        self.assertEqual(caught.exception.category, "http")
+        self.assertEqual(caught.exception.provider, "gemini")
+        self.assertIn("Google Gemini returned HTTP 503", str(caught.exception))
+        self.assertIn("after 2 retries", str(caught.exception))
+        for secret in (KEY, picture["data_base64"], picture["name"]):
+            self.assertNotIn(secret, str(caught.exception))
+
+    def test_503_retry_after_seconds_date_and_malformed(self):
+        wall_clock = 1_800_000_000
+        for header, minimum, maximum in [("6", 6, 6.25), (formatdate(wall_clock + 6, usegmt=True), 6, 6.25),
+                                         ("not a date", 1, 1.25), ("0", 1, 1.25)]:
+            with self.subTest(header=header):
+                error = HTTPError("https://example.test", 503, "", {"Retry-After": header}, ErrorBody(b'{}'))
+                opener = SequenceOpener(error, completion())
+                with patch("providers.time.time", return_value=wall_clock), patch("providers.time.sleep") as sleep:
+                    ProviderTransport(cfg("gemini"), opener=opener)(PAYLOAD, 30)
+                self.assertEqual(len(opener.calls), 2)
+                sleep.assert_called_once()
+                self.assertTrue(minimum <= sleep.call_args.args[0] <= maximum)
+
+    def test_503_long_retry_after_and_insufficient_deadline_return_http_status(self):
+        for retry_after, budget in [("16", 120), ("5", 4)]:
+            with self.subTest(retry_after=retry_after, budget=budget):
+                reason = b'{"error":{"message":"Busy, try later"}}'
+                body = ErrorBody(reason)
+                error = HTTPError("https://example.test", 503, "", {"Retry-After": retry_after}, body)
+                opener = SequenceOpener(error, completion())
+                with patch("providers.time.sleep") as sleep, self.assertRaises(ProviderError) as caught:
+                    ProviderTransport(cfg("gemini"), opener=opener)(PAYLOAD, budget)
+                sleep.assert_not_called()
+                self.assertEqual(len(opener.calls), 1)
+                self.assertTrue(body.closed)
+                self.assertIn("Google Gemini returned HTTP 503", str(caught.exception))
+                self.assertIn("Busy, try later", str(caught.exception))
+
+    def test_deadline_expiring_during_503_backoff_preserves_last_status(self):
+        error = HTTPError("https://example.test", 503, "", {}, ErrorBody(b'{}'))
+        opener = SequenceOpener(error, completion())
+        now = [100.0]
+        def oversleep(_):
+            now[0] += 11
+        with patch("providers.time.monotonic", side_effect=lambda: now[0]), patch("providers.time.sleep", side_effect=oversleep):
+            with self.assertRaises(ProviderError) as caught:
+                ProviderTransport(cfg("gemini"), opener=opener)(PAYLOAD, 10)
+        self.assertEqual(len(opener.calls), 1)
+        self.assertIn("Google Gemini returned HTTP 503", str(caught.exception))
+        self.assertNotIn("after one retry", str(caught.exception))
+
+    def test_503_and_disconnect_retries_share_attempt_limit(self):
+        def unavailable():
+            return HTTPError("https://example.test", 503, "", {}, ErrorBody(b'{}'))
+        for outcomes in ((ConnectionResetError(KEY), unavailable(), unavailable()),
+                         (unavailable(), ConnectionResetError(KEY), ConnectionResetError(KEY))):
+            opener = SequenceOpener(*outcomes, completion())
+            with self.subTest(last=type(outcomes[-1]).__name__), patch("providers.time.sleep") as sleep, self.assertRaises(ProviderError):
+                ProviderTransport(cfg("gemini"), opener=opener)(PAYLOAD, 30)
+            self.assertEqual(len(opener.calls), 3)
+            self.assertEqual(sleep.call_count, 2)
+
+    def test_other_http_and_malformed_responses_never_retry(self):
+        for status in (400, 401, 403, 404, 429, 500, 502, 504):
             with self.subTest(status=status):
                 body = ErrorBody(b'{}')
                 error = HTTPError("https://example.test/" + KEY, status, KEY, {}, body)

@@ -9,7 +9,7 @@ from pathlib import Path
 import stat
 import zipfile
 
-VERSION = "0.2.5"
+VERSION = "0.2.6"
 FILES = (
     "app.py", "conversation.py", "engine.py", "ct2_core.py", "providers.py", "checkpoint_registry.py",
     "model_assets.py", "windows_runtime.py", "check_setup.py", "images.py", "build_release.py", "README.md", "RELEASE_NOTES.md", "LICENSE",

@@ -2,7 +2,7 @@
 
 (() => {
   const $ = (id) => document.getElementById(id);
-  const CLIENT_VERSION = "0.2.5";
+  const CLIENT_VERSION = "0.2.6";
   const DEFAULT_HOST = {name: "Escherichia coli str. K-12 substr. MG1655", id: 7917};
   const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
   const MAX_IMAGES = 3, MAX_IMAGE_BYTES = 5 * 1024 * 1024, MAX_IMAGE_TOTAL = 10 * 1024 * 1024;

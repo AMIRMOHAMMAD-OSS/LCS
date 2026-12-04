@@ -31,7 +31,7 @@ import ct2_core as core
 from images import IMAGE_ONLY_PROMPT, MAX_CHAT_BODY_BYTES, attachment_metadata, normalize_attachments
 from providers import ProviderConfig, ProviderError, ProviderTransport, provider_catalog, test_connection
 
-VERSION = "0.2.5"
+VERSION = "0.2.6"
 DEFAULT_HOST = {"name": "Escherichia coli str. K-12 substr. MG1655", "id": 7917}
 EGFP = "MVSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTTGKLPVPWPTLVTTLTYGVQCFSRYPDHMKQHDFFKSAMPEGYVQERTIFFKDDGNYKTRAEVKFEGDTLVNRIELKGIDFKEDGNILGHKLEYNYNSHNVYIMADKQKNGIKVNFKIRHNIEDGSVQLADHYQQNTPIGDGPVLLPDNHYLSTQSALSKDPNEKRDHMVLLEFVTAAGITLGMDELYK"
 ISSUE_NAMES = {"homopolymer": "long runs of one nucleotide", "direct_repeat": "repeated DNA segments",

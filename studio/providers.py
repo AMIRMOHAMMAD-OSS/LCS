@@ -8,11 +8,14 @@ validators which decide whether a model action is allowed.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 import errno
 from http.client import IncompleteRead, RemoteDisconnected
 import ipaddress
 import json
 import math
+import random
 import re
 import socket
 import ssl
@@ -55,6 +58,8 @@ _MODES = {"json_schema", "json_object", "text"}
 _ERROR_BODY_LIMIT = 16_384
 _ERROR_DETAIL_LIMIT = 512
 _CONNECTION_RETRY_DELAY = 0.5
+_MAX_ATTEMPTS = 3
+_MAX_RETRY_WAIT = 15.0
 
 
 def provider_catalog():
@@ -259,6 +264,34 @@ def _provider_name(config):
     return _PROVIDERS[config.provider]["label"]
 
 
+def _retry_suffix(attempt):
+    if attempt == 1:
+        return ""
+    return " after one retry" if attempt == 2 else f" after {attempt - 1} retries"
+
+
+def _unavailable_delay(retry_after, attempt):
+    """Honor an HTTP delay or date as a minimum. The caller enforces the wait limit."""
+    backoff = 2 ** (attempt - 1) + random.uniform(0, 0.25)
+    if not isinstance(retry_after, str):
+        return backoff
+    value = retry_after.strip()
+    if re.fullmatch(r"[0-9]+", value):
+        digits = value.lstrip("0") or "0"
+        if len(digits) > 2:
+            return math.inf
+        return max(backoff, int(digits))
+    if len(value) > 128:
+        return backoff
+    try:
+        when = parsedate_to_datetime(value)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(backoff, when.timestamp() - time.time())
+    except (ValueError, OverflowError, OSError, TypeError):
+        return backoff
+
+
 def _network_error(config, category, attempts=1):
     summaries = {
         "dns": "its API address could not be resolved (DNS failure).",
@@ -273,7 +306,7 @@ def _network_error(config, category, attempts=1):
     }
     message = _provider_name(config) + " connection failed: " + summaries[category]
     if attempts > 1:
-        message += " The same request failed again after one retry."
+        message += " The same request failed again" + _retry_suffix(attempts) + "."
     if config.provider in {"ollama", "compatible"} and _local_provider(config):
         message += " Check that your local language-model server is running and that its API address is correct."
     elif category == "tls_certificate":
@@ -384,10 +417,15 @@ class ProviderTransport:
                         for attachment in (message.get("attachments") or [])]
         request = Request(url, data=json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8"), headers=headers, method="POST")
         deadline = time.monotonic() + timeout
-        for attempt in range(2):
+        disconnect_retried = False
+        pending_503 = None
+        for attempt in range(1, _MAX_ATTEMPTS + 1):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                if pending_503 is not None:
+                    raise pending_503 from None
                 raise _network_error(self.config, "timeout") from None
+            pending_503 = None
             try:
                 with self.opener.open(request, timeout=remaining) as response:
                     raw = response.read(2_000_001)
@@ -397,6 +435,7 @@ class ProviderTransport:
                 break
             except HTTPError as exc:
                 code = exc.code
+                retry_after = exc.headers.get("Retry-After") if code == 503 and exc.headers else None
                 detail = _http_error_detail(exc, self.config.api_key)
                 # A provider may reflect input image data, including partial
                 # data, in an error body. Keep status guidance without that body.
@@ -413,14 +452,22 @@ class ProviderTransport:
                     advice += " For screenshots, choose a model that supports image input, or remove the attachments and paste the report text. Check the provider's image size limits too."
                 if detail:
                     advice += " Provider details: " + detail
-                raise ProviderError(f"{_provider_name(self.config)} returned HTTP {code}. {advice}",
-                                    category="http", provider=self.config.provider) from None
+                failure = ProviderError(f"{_provider_name(self.config)} returned HTTP {code}{_retry_suffix(attempt)}. {advice}",
+                                        category="http", provider=self.config.provider)
+                if code == 503 and attempt < _MAX_ATTEMPTS:
+                    delay = _unavailable_delay(retry_after, attempt)
+                    if delay <= _MAX_RETRY_WAIT and delay < deadline - time.monotonic():
+                        pending_503 = failure
+                        time.sleep(delay)
+                        continue
+                raise failure from None
             except (URLError, OSError, RemoteDisconnected, IncompleteRead) as exc:
                 category, retryable = _network_category(exc)
-                if attempt == 0 and retryable and deadline - time.monotonic() > _CONNECTION_RETRY_DELAY:
+                if retryable and not disconnect_retried and attempt < _MAX_ATTEMPTS and deadline - time.monotonic() > _CONNECTION_RETRY_DELAY:
+                    disconnect_retried = True
                     time.sleep(_CONNECTION_RETRY_DELAY)
                     continue
-                raise _network_error(self.config, category, attempt + 1) from None
+                raise _network_error(self.config, category, attempt) from None
             except (ValueError, UnicodeError):
                 raise ProviderError(f"{_provider_name(self.config)} returned an unreadable response. Check the API address and model compatibility.",
                                     category="response", provider=self.config.provider) from None

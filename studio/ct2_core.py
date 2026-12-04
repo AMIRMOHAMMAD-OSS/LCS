@@ -1123,7 +1123,7 @@ import tempfile
 import traceback
 
 
-SCRIPT_VERSION = "ct2_studio_repair_v0.2.5"
+SCRIPT_VERSION = "ct2_studio_repair_v0.2.6"
 CC22_INPUT_SHA256 = "c1d805de5940574cdb01626b45903182fc0658084ccbeff40e01d290cb37c3fe"
 HISTORICAL_TWIST = {
     "source": "User-provided screenshot of the cc_22 draft; manually transcribed",
