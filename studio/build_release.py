@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the small, reproducible CT2 Studio application ZIP (no model weights)."""
+"""Build the small, reproducible CodonTransformer Robot application ZIP (no model weights)."""
 from __future__ import annotations
 
 import argparse
@@ -8,12 +8,13 @@ from pathlib import Path
 import stat
 import zipfile
 
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 FILES = (
     "app.py", "conversation.py", "engine.py", "ct2_core.py", "providers.py", "checkpoint_registry.py",
     "model_assets.py", "windows_runtime.py", "check_setup.py", "images.py", "build_release.py", "README.md", "RELEASE_NOTES.md", "LICENSE",
     "launch.sh", "launch_mac.sh", "launch_windows.bat", "requirements-ct2.txt",
-    ".gitignore", "web/index.html", "web/app.js", "web/style.css",
+    ".gitignore", "web/index.html", "web/app.js", "web/style.css", "web/codontransformer-logo.png",
+    "THIRD_PARTY_NOTICES.md", "third_party/CodonTransformer-LICENSE.txt",
     "bundled_assets/ct2_assets_222395/candidate_model.py",
     "bundled_assets/ct2_assets_222395/candidate_collator.py",
     "bundled_assets/ct2_assets_222395/SHA256SUMS",

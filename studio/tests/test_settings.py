@@ -1,4 +1,6 @@
 """Session isolation and provider routing without network or real model inference."""
+import contextlib
+import io
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,6 +12,7 @@ from unittest.mock import patch
 from app import Handler, Service
 from providers import ProviderError
 from tests.fixtures import SimulatedEngine, simulated_transport
+from tests.test_engine import FakeAdapter, OfflineEngine
 
 
 class RecordingEngine(SimulatedEngine):
@@ -129,6 +132,57 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(self.engine.planner.model, "repair-model")
         self.assertEqual(self.engine.llm_metadata["provider"], "openai")
         self.assertNotIn("api_key", self.engine.llm_metadata)
+
+    def test_failed_gemini_refinement_remains_grounded_on_the_next_chat(self):
+        # A fake checkpoint only satisfies availability; all model computation
+        # uses the explicitly injected adapter, never deserializes this file.
+        (self.root / "checkpoints").mkdir()
+        (self.root / "checkpoints/update_000273192.ckpt").write_bytes(b"TEST ONLY: injected adapter")
+        engine = OfflineEngine(self.root, self.engine.output_root, adapter_factory=FakeAdapter)
+        self.service.engine = engine
+        self.service.configure(self.a, {"provider": "gemini", "model": "test-gemini", "api_key": "not-a-real-api-key"})
+        self.service.submit(self.a, {"text": ">protein\nM" + "A" * 35})
+        generated = self.wait_done(self.a)["design"]
+        self.assertTrue(engine.health()["ct2"]["loaded"])
+
+        def fail_provider(payload, timeout):
+            raise ProviderError("Google Gemini HTTP 503: temporarily unavailable.")
+        with patch("app.ProviderTransport", return_value=fail_provider), contextlib.redirect_stdout(io.StringIO()):
+            self.service.submit(self.a, {"design_id": generated["id"]}, action="refine")
+            failed = self.wait_done(self.a)
+        self.assertEqual(failed["design"]["status"], "failed")
+        self.assertEqual(failed["design"]["dna"], generated["dna"])
+        self.assertEqual(failed["last_operation"]["error_component"], "model_provider")
+        self.assertIn("Google Gemini", failed["messages"][-1]["text"])
+        self.assertIn("Retry refinement", failed["messages"][-1]["text"])
+        self.assertIn("CT2 is still loaded", failed["messages"][-1]["text"])
+
+        requests = []
+        self.service.connections[self.a]["conversation"].transport = lambda payload, timeout: requests.append(payload) or simulated_transport(payload, timeout)
+        self.service.submit(self.a, {"text": "What happened?"})
+        followup = self.wait_done(self.a)
+        self.assertIsNone(followup["error"])
+        system = requests[0]["messages"][0]["content"]
+        state = json.loads(system.split("\nCURRENT_STATE=", 1)[1].split("\nOUTPUT_SCHEMA=", 1)[0])
+        self.assertEqual(state["model_connection"]["provider"], "gemini")
+        self.assertEqual(state["model_connection"]["connection_kind"], "remote_api")
+        self.assertEqual(state["last_operation"]["operation"], "refine")
+        self.assertEqual(state["last_operation"]["status"], "failed")
+        self.assertEqual(state["design"]["error_component"], "model_provider")
+        self.assertTrue(state["ct2_status"]["loaded"])
+        self.assertEqual(state["ct2_status"]["last_successful_generation"]["design_id"], generated["id"])
+        self.assertFalse(state["repair_scope"]["vendor_coordinates_mapped"])
+        self.assertNotIn("not-a-real-api-key", system)
+        self.assertNotIn("last_request_status", system)
+
+    def test_connection_state_classifies_endpoint_without_exposing_credentials(self):
+        self.service.configure(self.a, {"provider": "compatible", "model": "local-test",
+                                       "base_url": "http://127.0.0.1:8000/v1", "api_key": "test-key"})
+        state = self.service._state_for_model(self.service.sessions[self.a])
+        self.assertEqual(state["model_connection"]["connection_kind"], "loopback_api")
+        self.assertFalse(state["ct2_status"]["loaded"])
+        self.assertIsNone(state["ct2_status"]["last_successful_generation"])
+        self.assertNotIn("test-key", json.dumps(state))
 
     def test_busy_connection_cannot_be_replaced_or_cleared(self):
         self.connect(self.a)

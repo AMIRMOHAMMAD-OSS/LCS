@@ -10,6 +10,7 @@ import zipfile
 
 import ct2_core as core
 from engine import DEFAULT_HOST, Engine, decode_synonymous_argmax, validate_protein
+from providers import ProviderError
 
 
 class FakeAdapter:
@@ -139,6 +140,106 @@ class EngineTests(unittest.TestCase):
         html = (directory / "report.html").read_text()
         self.assertIn("Saccharomyces cerevisiae", html)
         self.assertIn("unverified context", html)
+
+    def test_health_distinguishes_files_available_from_in_process_model_loading(self):
+        missing = self.engine.health()["ct2"]
+        self.assertFalse(missing["files_available"])
+        self.assertFalse(missing["loaded"])
+        self.assertEqual(missing["runtime"], "in_process")
+        checkpoint, _ = core.select_checkpoint(self.root)
+        checkpoint.parent.mkdir(parents=True)
+        checkpoint.write_bytes(b"TEST ONLY: not a real checkpoint")
+        assets = self.root / "ct2_assets_222395"
+        for name in ("candidate_model.py", "candidate_collator.py", "source/CodonTransformerTokenizer.json"):
+            (assets / name).write_text("TEST ONLY", encoding="utf-8")
+        self.engine._health_cache = None
+        available = self.engine.health()["ct2"]
+        self.assertTrue(available["files_available"])
+        self.assertTrue(available["ready"])
+        self.assertFalse(available["loaded"])
+        self.assertIn("hashes are checked before first inference", available["detail"])
+        self.engine.generate("MK", DEFAULT_HOST)
+        loaded = self.engine.health()["ct2"]
+        self.assertTrue(loaded["files_available"])
+        self.assertTrue(loaded["loaded"])
+        self.assertEqual(loaded["runtime"], "in_process")
+
+    def test_provider_failure_retains_dna_and_cached_ct2_with_zero_repair_forwards(self):
+        class FailingPlanner(FakePlanner):
+            def plan(self, state):
+                super().plan(state)
+                raise ProviderError("The selected model provider could not complete this request.")
+
+        design = self.engine.generate("M" + "A" * 35, DEFAULT_HOST)
+        original_design = json.loads(json.dumps(design))
+        adapter = self.engine._adapter
+        calls_before = adapter.calls
+        with contextlib.redirect_stdout(io.StringIO()):
+            refined = self.engine.refine(design, planner_factory=FailingPlanner,
+                                         llm_metadata={"provider": "gemini", "model": "offline-test-model"})
+        self.assertEqual(design, original_design)
+        self.assertEqual(refined["dna"], design["dna"])
+        self.assertTrue(refined["protein_preserved"])
+        self.assertEqual(refined["changes_count"], 0)
+        self.assertEqual(refined["status"], "failed")
+        self.assertEqual(refined["error_component"], "model_provider")
+        self.assertEqual(refined["provenance"]["error_component"], "model_provider")
+        self.assertEqual(refined["provenance"]["ct2_forward_calls"], 0)
+        self.assertEqual(adapter.calls, calls_before)
+        self.assertIs(self.engine._adapter, adapter)
+        self.assertTrue(self.engine.health()["ct2"]["loaded"])
+        directory = self.engine.output_root / refined["report_id"]
+        report = json.loads((directory / "report.json").read_text())
+        saved = json.loads((directory / "design.json").read_text())
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["current_dna"], design["dna"])
+        self.assertEqual(report["ct2_forward_calls"], 0)
+        self.assertEqual(report["error_component"], "model_provider")
+        self.assertEqual(report["chat_demo"]["error_component"], "model_provider")
+        self.assertEqual(saved["error_component"], "model_provider")
+        self.assertEqual(saved["provenance"]["error_component"], "model_provider")
+        self.assertEqual(len(report["llm_events"]), 1)
+        self.assertIn("ProviderError:", report["error"])
+
+    def test_nonprovider_error_text_does_not_misclassify_the_failure(self):
+        class FailingPlanner(FakePlanner):
+            def plan(self, state):
+                raise RuntimeError("ProviderError: quoted text is not the exception type")
+
+        design = self.engine.generate("M" + "A" * 35, DEFAULT_HOST)
+        with contextlib.redirect_stdout(io.StringIO()):
+            refined = self.engine.refine(design, planner_factory=FailingPlanner)
+        self.assertEqual(refined["status"], "failed")
+        self.assertEqual(refined["error_component"], "unknown")
+        self.assertEqual(refined["provenance"]["error_component"], "unknown")
+        self.assertTrue(refined["error"].startswith("RuntimeError:"))
+
+    def test_unmapped_vendor_coordinate_593_never_targets_a_552_nt_insert(self):
+        design = self.engine.generate("M" + "A" * 182, DEFAULT_HOST)
+        self.assertEqual(len(design["dna"]), 552)
+        feedback = "Twist reports a repeat at construct base 593. These construct coordinates are unverified."
+        with contextlib.redirect_stdout(io.StringIO()):
+            refined = self.engine.refine(design, feedback_text=feedback)
+        scope = {"method": "local_insert_heuristics", "vendor_coordinates_mapped": False}
+        self.assertEqual(refined["provenance"]["repair_scope"], scope)
+        self.assertIsNone(refined["error_component"])
+        directory = self.engine.output_root / refined["report_id"]
+        report = json.loads((directory / "report.json").read_text())
+        self.assertEqual(report["chat_demo"]["repair_scope"], scope)
+        self.assertEqual(report["chat_demo"]["manual_feedback_used_as"], "unverified context only")
+        self.assertIsNone(report["twist_feedback"])
+        self.assertTrue(report["rounds"])
+        expected_positions = core.affected_codons(design["dna"], core.audit(design["dna"]), "repeats")
+        self.assertTrue(expected_positions)
+        for round_result in report["rounds"]:
+            positions = round_result["masked_positions"]
+            self.assertEqual(positions, expected_positions)
+            self.assertEqual(round_result["mask_sources"]["verified_current_twist_codons"], 0)
+            self.assertNotIn((593 - 1) // 3, positions)
+            self.assertTrue(all(0 < index < len(design["dna"]) // 3 - 1 for index in positions))
+        context = report["llm_events"][0]["state"]["manual_twist_context"]
+        self.assertIn("593", context["text_excerpt"])
+        self.assertIn("do not use numbers as edit coordinates", context["coordinate_status"])
 
 
 if __name__ == "__main__":

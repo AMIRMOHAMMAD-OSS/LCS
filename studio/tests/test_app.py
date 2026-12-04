@@ -96,6 +96,18 @@ class AppTests(unittest.TestCase):
             self.service.submit(self.sid, {"attachments": [image]}, action="example")
         self.assertEqual(self.engine.generation_count, 0)
 
+    def test_failed_refinement_reply_keeps_partial_improvements_and_labels_unmapped_scope(self):
+        design = self.engine.generate("M" + "A" * 35, {"name": "Escherichia coli str. K-12 substr. MG1655", "id": 7917})
+        design.update(operation="refine", status="failed", error="ProviderError: Google Gemini HTTP 503.",
+                      error_component="model_provider", changes_count=38)
+        reply = self.service._design_reply(design, connection={"provider": "gemini", "model": "test-gemini"},
+                                           unmapped_vendor_context=True)
+        self.assertIn("38 accepted synonymous codon changes", reply)
+        self.assertIn("retained candidate", reply)
+        self.assertIn("not a targeted repair", reply)
+        self.assertIn("local checks on the coding insert", reply)
+        self.assertNotIn("original DNA", reply)
+
     def test_example_respects_selected_host(self):
         self.service.submit(self.sid, {"host_query": "Saccharomyces cerevisiae"}, action="example")
         result = self.wait_done()
@@ -140,6 +152,10 @@ class AppTests(unittest.TestCase):
                 raise
             self.assertIn("session_id", state)
             self.sid = state["session_id"]
+            with client.open(base + "/codontransformer-logo.png") as response:
+                self.assertEqual(response.headers["Content-Type"], "image/png")
+                expected_logo = (Path(__file__).resolve().parents[1] / "web" / "codontransformer-logo.png").read_bytes()
+                self.assertEqual(response.read(), expected_logo)
             self.service.submit(self.sid, {"text": ">test\nM" + "A" * 20})
             result = self.wait_done()
             report_id = result["design"]["report_id"]

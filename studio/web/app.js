@@ -5,6 +5,7 @@
   const DEFAULT_HOST = {name: "Escherichia coli str. K-12 substr. MG1655", id: 7917};
   const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
   const MAX_IMAGES = 3, MAX_IMAGE_BYTES = 5 * 1024 * 1024, MAX_IMAGE_TOTAL = 10 * 1024 * 1024;
+  const MAX_RETRY_IMAGE_BYTES = 40 * 1024 * 1024;
   const ui = {
     state: null, health: null, preferredHost: {...DEFAULT_HOST}, hostChosen: false,
     connected: false, sending: false, pollTimer: null, pollActive: false,
@@ -13,12 +14,14 @@
     hostSearchId: 0, currentConversationId: null, healthTimer: null,
     settings: null, settingsBusy: false, setupShown: false,
     pendingImages: [], readingImages: false, attachmentEpoch: 0, imageReaders: new Set(),
+    retryRequests: new Map(), retryImageBytes: 0, retryEpoch: 0,
   };
   const iconPaths = {
     copy: '<rect x="7" y="7" width="10" height="11" rx="2"/><path d="M13 7V4a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
     document: '<path d="M12 2H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7l-5-5Z"/><path d="M12 2v5h5M7 11h6M7 14h6"/>',
     dna: '<path d="M6 3c0 7 8 7 8 14M14 3c0 7-8 7-8 14M7 5h6M8 9h4M7 15h6"/>',
     image: '<rect x="2" y="3" width="16" height="14" rx="2"/><circle cx="7" cy="7" r="1.5"/><path d="m3 15 4-4 3 3 3-5 4 6"/>',
+    retry: '<path d="M16.5 8a6.7 6.7 0 1 0 .1 4M16.5 3.5V8H12"/>',
   };
 
   function el(tag, className, text) {
@@ -93,7 +96,7 @@
       });
       const raw = await response.text();
       let value;
-      try { value = JSON.parse(raw); } catch { throw new Error("The local server returned an unreadable response. Check that CT2 Studio is running."); }
+      try { value = JSON.parse(raw); } catch { throw new Error("The local server returned an unreadable response. Check that CodonTransformer Robot is running."); }
       if (!response.ok) {
         const reason = typeof value?.error === "string" ? value.error : value?.message;
         throw new Error(reason || `The request could not complete (HTTP ${response.status}).`);
@@ -101,7 +104,7 @@
       return value;
     } catch (error) {
       if (error.name === "AbortError") throw new Error("The workspace connection timed out. Your model job may still be running; check the connection before retrying.");
-      if (error instanceof TypeError) throw new Error("Cannot reach CT2 Studio. Keep the launch terminal open on this computer, then check the connection.");
+      if (error instanceof TypeError) throw new Error("Cannot reach CodonTransformer Robot. Keep the launch terminal open on this computer, then check the connection.");
       throw error;
     } finally { clearTimeout(timer); }
   }
@@ -135,6 +138,9 @@
     ["sidebar-host", "composer-host"].forEach((id) => { $(id).disabled = busy || !ct2Ready(); });
     $("open-settings").disabled = busy;
     $("health-open-settings").disabled = busy;
+    document.querySelectorAll('[data-action="resend"]').forEach((button) => {
+      button.disabled = busy || ui.readingImages || ui.settingsBusy || !chatReady;
+    });
     document.querySelectorAll('[data-action="refine"],[data-action="review"]').forEach((button) => {
       const current = button.dataset.designId === ui.state?.design?.id;
       button.disabled = busy || !current || button.dataset.unavailable === "true" || (button.dataset.action === "refine" && !designReady);
@@ -276,7 +282,7 @@
         concerns.append(more);
       }
     } else concerns.append(el("p", "clear-description", "No local target is exceeded in this insert. Vendor acceptance still needs to be checked."));
-    concerns.append(el("p", "concern-description", "These are potential concerns from local sequence checks. Twist has not assessed this design or its vector context."));
+    concerns.append(el("p", "concern-description", "These local checks flag potential concerns in the coding insert. They do not establish Twist acceptance or assess vector context."));
     card.append(concerns);
 
     const actions = el("div", "design-actions");
@@ -298,7 +304,7 @@
     card.append(actions);
     if (design.operation === "refine") {
       const changed = Number.isFinite(Number(design.changes_count)) ? `${formatNumber(design.changes_count)} codons changed. ` : "";
-      card.append(el("p", "design-footnote", `${changed}The preserved protein sequence is verified independently of Qwen’s response.`));
+      card.append(el("p", "design-footnote", `${changed}Python verifies that the complete protein sequence is preserved, independently of the AI assistant.`));
     } else if (!current) card.append(el("p", "design-footnote", "Previous design. The current version is shown later in the conversation."));
     const detail = el("details", "design-meta-details");
     detail.dataset.detailKey = `checks-${design.id}`;
@@ -320,7 +326,7 @@
         if (!attachment || !IMAGE_TYPES.has(attachment.mime_type)) return;
         const label = el("span", "message-attachment");
         label.append(icon("image"), document.createTextNode(String(attachment.name || "Screenshot").slice(0, 120)));
-        label.title = "Sent to your model for this turn. Attach it again if you want the model to reread it.";
+        label.title = "Use Send again to resend this screenshot while it remains in this page's memory. After reloading, attach it again.";
         attachments.append(label);
       });
       if (attachments.childNodes.length) body.append(attachments);
@@ -351,17 +357,35 @@
     $("welcome").hidden = messages.length > 0;
     $("messages").replaceChildren();
     const renderedDesigns = new Set();
+    let precedingUser = null;
     messages.forEach((message) => {
       const isUser = message.role === "user";
+      if (isUser) precedingUser = message;
       const article = el("article", `message ${isUser ? "user" : "assistant"}`);
       article.dataset.messageId = message.id || "";
       const header = el("div", "message-header");
       const avatar = el("span", `message-avatar ${isUser ? "user" : "assistant"}`, isUser ? "Y" : "");
-      if (!isUser) avatar.append(icon("dna"));
+      if (!isUser) {
+        const logo = el("img", "official-logo");
+        logo.src = "/codontransformer-logo.png";
+        logo.alt = "";
+        avatar.append(logo);
+      }
       avatar.setAttribute("aria-hidden", "true");
-      header.append(avatar, el("span", "message-author", isUser ? "You" : "CT2 Studio"));
+      header.append(avatar, el("span", "message-author", isUser ? "You" : "CodonTransformer Robot"));
       const timestamp = timeLabel(message.created_at);
       if (timestamp) header.append(el("span", "message-time", timestamp));
+      if (precedingUser?.id) {
+        const resend = el("button", "message-retry");
+        const label = isUser ? "Send again" : "Retry response";
+        resend.type = "button";
+        resend.dataset.action = "resend";
+        resend.dataset.messageId = precedingUser.id;
+        resend.setAttribute("aria-label", label);
+        resend.title = `${label}: resend the same message using the current model settings and design. May use API credits.`;
+        resend.append(icon("retry"), el("span", "", label));
+        header.append(resend);
+      }
       const body = el("div", "message-body");
       renderMessageBody(body, message);
       if (message.design_id && !renderedDesigns.has(message.design_id)) {
@@ -429,6 +453,7 @@
     const newConversation = ui.currentConversationId && snapshot.session_id !== ui.currentConversationId;
     if (newConversation) {
       clearPendingImages();
+      clearRetryHistory();
       ui.selectedRegions.clear(); ui.expandedIssues.clear(); ui.renderSignature = ""; ui.dismissedError = "";
       ui.settings = null; ui.health = null;
       loadSettings(); refreshHealth();
@@ -466,6 +491,7 @@
     if (isBusy() || ui.readingImages || ui.settingsBusy || (!text.trim() && !ui.pendingImages.length)) return;
     if (!llmConfigured()) { openSettings(); return; }
     const epoch = ui.attachmentEpoch;
+    const retryEpoch = ui.retryEpoch;
     ui.sending = true; ui.dismissedError = ""; setControlStates();
     try {
       const payload = {text: text.trim()};
@@ -474,12 +500,12 @@
       const snapshot = await api("/api/message", {method: "POST", body: JSON.stringify(payload)});
       if (epoch === ui.attachmentEpoch) clearPendingImages();
       $("message-input").value = ""; autosize();
-      acceptSnapshot(snapshot); scrollToBottom(true);
+      acceptSnapshot(snapshot); rememberMessageRequest(snapshot, payload, retryEpoch); scrollToBottom(true);
     } catch (error) { showError(error.message); } finally { ui.sending = false; setControlStates(); }
   }
   async function action(name, designId) {
     if (isBusy()) return;
-    if (name === "new_chat") clearPendingImages();
+    if (name === "new_chat") { clearPendingImages(); clearRetryHistory(); }
     if ((name === "example" || name === "refine") && (!llmConfigured() || !ct2Ready())) { openSettings(); return; }
     ui.sending = true; ui.dismissedError = ""; setControlStates();
     try {
@@ -495,6 +521,68 @@
       acceptSnapshot(snapshot); scrollToBottom(true);
       if (name === "new_chat") $("message-input").focus();
     } catch (error) { showError(error.message); } finally { ui.sending = false; setControlStates(); }
+  }
+
+  function imageByteLength(encoded) {
+    return encoded.length / 4 * 3 - (encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0);
+  }
+  function matchingAttachments(metadata, attachments) {
+    return Array.isArray(metadata) && Array.isArray(attachments) && metadata.length === attachments.length &&
+      metadata.every((item, index) => {
+        const attachment = attachments[index];
+        return attachment && typeof attachment.data_base64 === "string" &&
+          item.name === attachment.name.trim() && item.mime_type === attachment.mime_type &&
+          item.size_bytes === imageByteLength(attachment.data_base64);
+      });
+  }
+  function clearRetryHistory() {
+    ui.retryEpoch++;
+    ui.retryRequests.clear();
+    ui.retryImageBytes = 0;
+  }
+  function rememberMessageRequest(snapshot, payload, expectedEpoch = ui.retryEpoch) {
+    if (expectedEpoch !== ui.retryEpoch || !payload.attachments?.length) return;
+    const message = [...(snapshot.messages || [])].reverse().find((item) => item.role === "user");
+    if (!message?.id || (payload.text.trim() && message.text !== payload.text.trim()) ||
+        !matchingAttachments(message.attachments, payload.attachments)) return;
+    const attachments = payload.attachments.map(({name, mime_type, data_base64}) => ({name, mime_type, data_base64}));
+    const sizeBytes = attachments.reduce((total, attachment) => total + imageByteLength(attachment.data_base64), 0);
+    if (sizeBytes > MAX_RETRY_IMAGE_BYTES) return;
+    const previous = ui.retryRequests.get(message.id);
+    if (previous) { ui.retryImageBytes -= previous.sizeBytes; ui.retryRequests.delete(message.id); }
+    while (ui.retryRequests.size && ui.retryImageBytes + sizeBytes > MAX_RETRY_IMAGE_BYTES) {
+      const oldest = ui.retryRequests.keys().next().value;
+      ui.retryImageBytes -= ui.retryRequests.get(oldest).sizeBytes;
+      ui.retryRequests.delete(oldest);
+    }
+    ui.retryRequests.set(message.id, {attachments, sizeBytes});
+    ui.retryImageBytes += sizeBytes;
+  }
+  function buildResendPayload(message, cached, hostQuery) {
+    if (!message || message.role !== "user" || typeof message.text !== "string") {
+      throw new Error("That message is no longer available in this conversation.");
+    }
+    const payload = {text: message.text};
+    if (message.attachments?.length) {
+      if (!matchingAttachments(message.attachments, cached?.attachments)) {
+        throw new Error("The original screenshots are no longer in this page's memory. Copy this message into the composer and reattach its screenshots before sending it again.");
+      }
+      payload.attachments = cached.attachments.map(({name, mime_type, data_base64}) => ({name, mime_type, data_base64}));
+    }
+    if (hostQuery) payload.host_query = hostQuery;
+    return payload;
+  }
+  async function resendMessage(message) {
+    if (isBusy() || ui.readingImages || ui.settingsBusy) return;
+    if (!llmConfigured()) { openSettings(); return; }
+    const retryEpoch = ui.retryEpoch;
+    try {
+      const payload = buildResendPayload(message, ui.retryRequests.get(message?.id), ct2Ready() ? ui.preferredHost.name : "");
+      ui.sending = true; ui.dismissedError = ""; setControlStates();
+      const snapshot = await api("/api/message", {method: "POST", body: JSON.stringify(payload)});
+      acceptSnapshot(snapshot); rememberMessageRequest(snapshot, payload, retryEpoch); scrollToBottom(true);
+    } catch (error) { showError(error.message); }
+    finally { ui.sending = false; setControlStates(); }
   }
 
   async function copyDNA(design) {
@@ -543,7 +631,7 @@
       card.append(preview, label, remove); list.append(card);
     });
     const count = ui.pendingImages.length;
-    $("image-attachment-status").textContent = ui.readingImages ? "Reading screenshots..." : count ? `${count} image${count === 1 ? "" : "s"} ready to send. Images go to your selected model for this turn; its text reply remains in the conversation.` : "";
+    $("image-attachment-status").textContent = ui.readingImages ? "Reading screenshots..." : count ? `${count} image${count === 1 ? "" : "s"} ready to send. Sent images remain in this page's memory for Send again; reloading, disconnecting, or starting a new conversation clears them.` : "";
     $("image-attachment-status").hidden = !count && !ui.readingImages;
     setControlStates();
   }
@@ -751,6 +839,7 @@
     try {
       ui.settings = await api("/api/settings/clear", {method: "POST", body: "{}"});
       clearPendingImages();
+      clearRetryHistory();
       $("api-key-input").value = "";
       fillSettings(); await refreshHealth();
       settingsStatus("Disconnected. The saved API key has been cleared from this session.");
@@ -851,8 +940,13 @@
   $("messages").addEventListener("click", (event) => {
     const button = event.target.closest("[data-action]");
     if (!button || button.disabled) return;
-    const design = findDesign(button.dataset.designId); if (!design) return;
     const kind = button.dataset.action;
+    if (kind === "resend") {
+      const message = (ui.state?.messages || []).find((item) => item.id === button.dataset.messageId && item.role === "user");
+      resendMessage(message);
+      return;
+    }
+    const design = findDesign(button.dataset.designId); if (!design) return;
     if (kind === "copy") copyDNA(design);
     else if (kind === "refine" || kind === "review") action(kind, design.id);
     else if (kind === "more-issues") {
@@ -871,6 +965,7 @@
   $("dismiss-error").addEventListener("click", () => { ui.dismissedError = $("error-text").textContent; $("error-banner").hidden = true; });
   $("retry-connection").addEventListener("click", async () => { ui.dismissedError = ""; await pollState(); await refreshHealth(); });
   document.addEventListener("visibilitychange", () => { if (!document.hidden && ui.state?.busy) pollState(); });
+  window.addEventListener("pagehide", () => { clearPendingImages(); clearRetryHistory(); });
   window.addEventListener("resize", () => {
     document.querySelectorAll(".sequence-display[data-sequence-id]").forEach((display) => {
       const design = findDesign(display.dataset.sequenceId); if (design) renderSequence(display, design);

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """CT2 + LLM: bounded, protein-preserving local repair with a detailed report.
 
-CT2 Studio supplies the selected provider transport. The legacy command-line
+CodonTransformer Robot supplies the selected provider transport. The legacy command-line
 entry point below retains its local Ollama defaults for existing installations.
 
 Run on the existing Mac Studio installation:
@@ -426,7 +426,7 @@ def _import_inference_dependency(module_name, label):
         raise RuntimeError(
             f"CT2 cannot find Python package '{missing}' while importing {label}. "
             "Install requirements-ct2.txt with the same Python environment that starts "
-            "CT2 Studio, then restart it."
+            "CodonTransformer Robot, then restart it."
         ) from exc
     except (ImportError, OSError) as exc:
         native_error = isinstance(exc, OSError) or getattr(exc, "winerror", None) is not None or "dll" in str(exc).lower()
@@ -436,19 +436,19 @@ def _import_inference_dependency(module_name, label):
             if sys.platform == "win32" or winerror is not None or "dll" in str(exc).lower():
                 recovery = (
                     "CT2 attempted to preload the Windows system C++ runtime. "
-                    "Install or repair the Microsoft Visual C++ x64 Redistributable, then restart CT2 Studio. "
+                    "Install or repair the Microsoft Visual C++ x64 Redistributable, then restart CodonTransformer Robot. "
                     "If an Anaconda environment still fails, use a fresh Python 3.11 virtual environment "
                     "and install requirements-ct2.txt there."
                 )
             else:
                 recovery = (
                     "Install requirements-ct2.txt in a Python environment compatible with your operating "
-                    "system and processor, then restart CT2 Studio."
+                    "system and processor, then restart CodonTransformer Robot."
                 )
             raise RuntimeError(f"CT2 could not load {label}'s native libraries{code}: {exc}. {recovery}") from exc
         raise RuntimeError(
             f"CT2 could not import {label}: {exc}. Its Python dependencies may be incompatible. "
-            "Reinstall requirements-ct2.txt in the environment that starts CT2 Studio, then restart it."
+            "Reinstall requirements-ct2.txt in the environment that starts CodonTransformer Robot, then restart it."
         ) from exc
 
 
@@ -461,7 +461,7 @@ def load_inference_dependencies():
     if found_version != "4.51.3":
         raise ValueError(
             f"CT2 requires transformers==4.51.3; this Python environment has {found_version}. "
-            "Install requirements-ct2.txt in the environment that starts CT2 Studio, then restart it."
+            "Install requirements-ct2.txt in the environment that starts CodonTransformer Robot, then restart it."
         )
     return torch, transformers
 
@@ -1123,7 +1123,7 @@ import tempfile
 import traceback
 
 
-SCRIPT_VERSION = "ct2_studio_repair_v0.2.3"
+SCRIPT_VERSION = "ct2_studio_repair_v0.2.4"
 CC22_INPUT_SHA256 = "c1d805de5940574cdb01626b45903182fc0658084ccbeff40e01d290cb37c3fe"
 HISTORICAL_TWIST = {
     "source": "User-provided screenshot of the cc_22 draft; manually transcribed",

@@ -1,10 +1,16 @@
-# CT2 Studio
+# CodonTransformer Robot
+
+<img src="web/codontransformer-logo.png" alt="CodonTransformer logo" width="88">
 
 A local chat application for CodonTransformer2. Connect your own language model, discuss a protein, generate host-conditioned coding DNA with CT2, and inspect or refine potential synthesis concerns.
 
-**Version 0.2.3 is a software preview.** Chat works with your own API connection and supports screenshots with an image-capable model. The matching inference code, tokenizer, and species map are included. DNA generation and refinement require the separately supplied, verified CT2 checkpoint. This download does not contain that checkpoint, and it does not substitute a simulated generator when it is missing.
+The application is named **CodonTransformer Robot**; **CT2** remains the DNA inference model. Existing `ct2-studio` archive/folder names, launch commands, and `CT2_STUDIO_ROOT` remain unchanged for compatible installations.
 
-[Download CT2 Studio ZIP](https://github.com/AMIRMOHAMMAD-OSS/LCS/releases/download/studio-v0.2.3/ct2-studio-v0.2.3.zip) · [Source code](https://github.com/AMIRMOHAMMAD-OSS/LCS/tree/main/studio)
+The official project logo is included unchanged. See [logo source and attribution](THIRD_PARTY_NOTICES.md).
+
+**Version 0.2.4 is a software preview.** Chat works with your own API connection and supports screenshots with an image-capable model. The matching inference code, tokenizer, and species map are included. DNA generation and refinement require the separately supplied, verified CT2 checkpoint. This download does not contain that checkpoint, and it does not substitute a simulated generator when it is missing.
+
+[Download CodonTransformer Robot ZIP](https://github.com/AMIRMOHAMMAD-OSS/LCS/releases/download/studio-v0.2.4/ct2-studio-v0.2.4.zip) · [Source code](https://github.com/AMIRMOHAMMAD-OSS/LCS/tree/main/studio)
 
 ## Start the application
 
@@ -47,23 +53,35 @@ No additional Python packages are needed for the interface and API chat. Launchi
 
 **A ChatGPT subscription and OpenAI API access have separate billing.** This app uses an API key; signing into ChatGPT does not connect it. Create or manage keys through [OpenAI](https://platform.openai.com/api-keys), [Google AI Studio](https://aistudio.google.com/apikey), or [Anthropic Console](https://console.anthropic.com/).
 
-The Gemini suggestion `gemini-3.5-flash-lite` was verified in a live connection during this release's preparation. It remains editable, and availability depends on your API account. A successful model-list request does not verify generation access. Use **Test & connect** to check an actual model response. HTTP 503 or timeouts can still occur during provider service or connection problems; the app now includes bounded, redacted provider error details when available.
+The Gemini suggestion `gemini-3.5-flash-lite` was verified in a live connection while preparing an earlier release. It remains editable, and availability depends on your API account. A successful model-list request does not verify generation access. Use **Test & connect** to check an actual model response. HTTP 503 or timeouts can still occur during provider service or connection problems; the app includes bounded, redacted provider error details when available.
 
-Models must follow CT2 Studio's structured decisions. Compatibility depends on the selected model and endpoint; selecting a provider does not mean every model from that provider is supported. If an OpenAI-compatible service rejects JSON schema mode, try JSON object mode or text mode in **Advanced connection options**. Responses are validated before any CT2 operation runs.
+Models must follow CodonTransformer Robot's structured decisions. Compatibility depends on the selected model and endpoint; selecting a provider does not mean every model from that provider is supported. If an OpenAI-compatible service rejects JSON schema mode, try JSON object mode or text mode in **Advanced connection options**. Responses are validated before any CT2 operation runs.
+
+### Send a message again
+
+Select **Send again** on a user message to resend its original text and screenshots. **Retry response** on an assistant reply resends the preceding user message. Both append a new request using the current provider, model, settings, expression host, and design. They do not roll back the conversation or restore an earlier design. Resending leaves any unsent draft and its attachments intact, and may use API credits or run another CT2 operation.
+
+Screenshots are reused only while their original bytes remain in the browser's memory cache. If they have been removed or the cache has been cleared, the app asks you to reattach the originals and sends no request; it never silently resends an image message as text alone.
+
+### Connection failures during chat or repair
+
+A repair can generate CT2 candidates locally and then encounter a connection error when asking your selected AI provider to choose among them. Error messages name that provider, and the assistant receives the last operation and actual CT2 load state to explain which step failed. CT2 runs inside CodonTransformer Robot's Python process; it does not require a separate CT2 inference server. A provider connection error alone does not establish a provider outage or a local model failure.
+
+Only recognized connection drops receive an automatic retry, with at most one retry per request. HTTP errors, including authentication and quota errors, TLS certificate failures, permanent DNS failures, timeouts, and unclassified failures are not automatically retried. A retry sends another provider request and may use API credits. If the operation still fails, the last validated DNA remains available.
 
 ## Discuss a screenshot
 
 Use **Image** beside the message box to attach a screenshot, or focus the message box and paste a copied image with **Ctrl+V** (**Cmd+V** on macOS). Add a question such as "Explain these Twist warnings," review the attachments, then send. Each message accepts up to **3 PNG, JPEG, or WebP images**, at most **5 MiB per image** and **10 MiB combined**.
 
-Your selected model and endpoint must support images. CT2 Studio formats image requests for OpenAI, Gemini, Anthropic, OpenAI-compatible APIs, and Ollama; support still depends on the actual model and account. A successful text connection test does not establish image support. Images go to the provider you selected and follow its API billing and data handling.
+Your selected model and endpoint must support images. CodonTransformer Robot formats image requests for OpenAI, Gemini, Anthropic, OpenAI-compatible APIs, and Ollama; support still depends on the actual model and account. A successful text connection test does not establish image support. Images go to the provider you selected and follow its API billing and data handling.
 
-For Twist screenshots, the assistant can explain visible warnings and discuss possible next steps. It cannot infer unreadable coordinates or assume that full-construct positions map directly to your coding sequence. Confirm the relevant text and any insert offset before using that feedback to guide edits. Uploading an image alone does not change DNA, contact the Twist assessment API, or establish vendor approval.
+For Twist screenshots, the assistant can explain visible warnings and discuss possible next steps. Screenshot coordinates are not automatically mapped to your coding insert. Before proposing a Twist-specific repair or claiming that an issue is resolved, the assistant needs the exact warning text and a confirmed mapping between the submitted construct and the insert, including any offset. Blurred coordinates need transcription or a clearer image. Uploading an image alone does not change DNA, contact the Twist assessment API, or establish vendor approval.
 
-Raw images are kept in memory for the current request and are not written to CT2 Studio's disk logs or reports. Filenames, attachment metadata, and the assistant's written interpretation may be saved in conversation history. Follow-up messages can refer to that written interpretation; attach the image again when you want the model to inspect it again.
+The server handles raw images only for the current request. The browser keeps up to 40 MiB of sent image data in memory for resending and removes the oldest images as needed. Starting a new conversation, disconnecting, reloading or leaving the page, or changing sessions clears that cache. Raw images are not written to disk logs, reports, or persistent browser storage. Filenames, attachment metadata, and the assistant's written interpretation may be saved in conversation history. Follow-up messages can refer to the written interpretation. To inspect an image again, resend its original message while the image remains cached, or attach it to a new message.
 
 ## Enable CT2 generation
 
-This release supports the frozen checkpoint **`update_000273192.ckpt`** and the earlier **`update_000222395.ckpt`**. CT2 Studio prefers 273192 when installed and otherwise uses 222395. Each checkpoint must match its approved SHA-256; an arbitrary training checkpoint cannot replace it.
+This release supports the frozen checkpoint **`update_000273192.ckpt`** and the earlier **`update_000222395.ckpt`**. CodonTransformer Robot prefers 273192 when installed and otherwise uses 222395. Each checkpoint must match its approved SHA-256; an arbitrary training checkpoint cannot replace it.
 
 The software ZIP is small. The 273192 checkpoint is a separate **1,596,499,650-byte download (about 1.60 GB)** from the [CT2 model release](https://github.com/AMIRMOHAMMAD-OSS/LCS/releases/tag/ct2-model-273192). Download `update_000273192.ckpt` from that release's Assets section. The application release workflow requires this model download and a successful real CPU inference check before it publishes the app ZIP.
 
@@ -83,7 +101,7 @@ Install the checkpoint into a model folder:
 python model_assets.py install-checkpoint --checkpoint /path/to/update_000273192.ckpt --root /path/to/ct2-robot
 ```
 
-The installer accepts either approved checkpoint hash and chooses its corresponding filename. To install the earlier version, pass the path to `update_000222395.ckpt` instead. CT2 Studio uses the bundled supporting files when the model folder has no `ct2_assets_222395` directory. An existing complete installation can use these paths directly:
+The installer accepts either approved checkpoint hash and chooses its corresponding filename. To install the earlier version, pass the path to `update_000222395.ckpt` instead. CodonTransformer Robot uses the bundled supporting files when the model folder has no `ct2_assets_222395` directory. An existing complete installation can use these paths directly:
 
 | Path relative to the model root | Purpose |
 | --- | --- |
@@ -132,7 +150,7 @@ Download the checkpoint directly into the default model folder. This avoids keep
 }
 ```
 
-`check_setup.py` verifies the inference dependencies, ModernBERT import, and checkpoint/supporting-file hashes. Add `--load-model` to also load the actual CT2 model before opening Studio.
+`check_setup.py` verifies the inference dependencies, ModernBERT import, and checkpoint/supporting-file hashes. Add `--load-model` to also load the actual CT2 model before opening CodonTransformer Robot.
 
 The Windows runtime fix introduced in version 0.2.2 remains included: CT2 prepares the Windows system C++ runtime before importing PyTorch. This addresses the old Anaconda runtime conflict that caused `WinError 1114` while loading `c10.dll`. The fix is included in the normal `app.py` path and `launch_windows.bat`; a separate workaround launcher is unnecessary. Missing packages and DLL initialization failures have distinct instructions. No system DLLs are replaced.
 
@@ -161,7 +179,7 @@ You may set `CT2_STUDIO_ROOT` to remember the model folder. Its default is `~/ct
 
 ### Install a model bundle
 
-The checkpoint release is separate from application release `studio-v0.2.3`. Download the checkpoint and use `install-checkpoint` above. [GitHub requires each release asset to be under 2 GiB](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas); this checkpoint fits as one separate asset. When installing from a different location, allow space for both the downloaded file and its installed copy. Downloading directly to `<model root>/checkpoints/update_000273192.ckpt` and passing that same path to `install-checkpoint` verifies it without making a second copy. The installer hashes and copies files in bounded chunks. A complete model ZIP can alternatively be installed with:
+The checkpoint release is separate from application release `studio-v0.2.4`. Download the checkpoint and use `install-checkpoint` above. [GitHub requires each release asset to be under 2 GiB](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas); this checkpoint fits as one separate asset. When installing from a different location, allow space for both the downloaded file and its installed copy. Downloading directly to `<model root>/checkpoints/update_000273192.ckpt` and passing that same path to `install-checkpoint` verifies it without making a second copy. The installer hashes and copies files in bounded chunks. A complete model ZIP can alternatively be installed with:
 
 ```bash
 python model_assets.py install --archive ct2-model.zip --root /path/to/ct2-robot
@@ -179,8 +197,8 @@ The export uses the selected supported checkpoint available in that model folder
 
 ## Upgrade an existing installation
 
-1. Stop CT2 Studio with Ctrl+C in its terminal.
-2. Download the v0.2.3 ZIP and extract its `ct2-studio` contents over your existing application folder, replacing the application files. Keep the existing `.venv` directory, model folder, and saved reports. The ZIP does not contain a replacement environment or checkpoint.
+1. Stop CodonTransformer Robot with Ctrl+C in its terminal.
+2. Download the v0.2.4 ZIP and extract its `ct2-studio` contents over your existing application folder, replacing the application files. Keep the existing `.venv` directory, model folder, and saved reports. The ZIP does not contain a replacement environment or checkpoint.
 3. Run `check_setup.py` with the Python executable from that environment and the same model root used previously. On Windows:
 
    ```powershell
@@ -196,22 +214,22 @@ Start with a greeting, then ask for coding DNA for your protein. Choose the exac
 
 The current model accepts one complete protein that starts with **M**, contains the 20 standard amino acids, and is at most **509 residues** long. A single terminal `*` is accepted and normalized. It uses the standard genetic code.
 
-CT2 returns a DNA card with GC content, the independent translation check, and highlighted regions of concern. Ask for an explanation or select **Refine this sequence** to request a synonymous repair. You can download the DNA FASTA and the complete report.
+CT2 returns a DNA card with GC content, the independent translation check, and highlighted regions of concern. Ask for an explanation or select **Refine this sequence** to request a synonymous repair guided by local heuristics on the coding insert. This repair does not automatically target positions read from a Twist screenshot. You can download the DNA FASTA and the complete report.
 
 The language model handles conversation and chooses allowed actions. CT2 generates the DNA candidates. Python independently checks translation and measures the local constraints. No generated candidate is accepted if it changes the target protein.
 
 ## Interpret the results
 
-- The local checks flag possible synthesis concerns. This application is not connected to Twist's assessment API and does not determine vendor acceptance.
+- The local checks and repair heuristics assess the coding insert. This application is not connected to Twist's assessment API, does not assess an unprovided full construct, and does not determine vendor acceptance.
 - Refinement can stop with concerns remaining. It retains the last validated DNA when a search stalls or fails.
 - Preserving the amino-acid sequence does not establish unchanged expression or folding. CT2 scores are model scores, not experimentally validated expression predictions.
-- Pasted vendor feedback is retained as user-supplied context. Full-construct coordinates need a confirmed offset before they can guide insert edits. A changed DNA sequence needs a fresh vendor assessment.
+- Pasted or pictured vendor feedback is retained as user-supplied context. Exact warning text and a confirmed construct-to-insert mapping are needed before discussing targeted edits. Screenshot coordinates are not automatically applied to the insert. A changed DNA sequence needs a fresh vendor assessment.
 
 ## Keys, data, and saved reports
 
 API keys entered in **Model & setup** are kept in the running application's memory for that browser session. They are not written to configuration files or browser storage. **Disconnect** removes the connection; stopping the app clears its in-memory connections. Closing a tab alone is not a guarantee that the server has cleared its session.
 
-Conversation text, protein sequences, attached images, and relevant sequence measurements can be sent to the provider you select. Use a provider and account appropriate for your data. A local Ollama connection can keep model inference on your own computer. Raw images are sent only with their current request and are not saved to local logs or reports; written interpretations and attachment metadata may remain in history.
+Conversation text, protein sequences, attached images, and relevant sequence measurements can be sent to the provider you select. Use a provider and account appropriate for your data. A local Ollama connection can keep model inference on your own computer. The server handles raw images only within each request; the browser retains recent images in a bounded memory cache for resending. Starting a new conversation, disconnecting, reloading or leaving the page, or changing sessions clears that cache. Raw images are not saved to local logs, reports, or persistent browser storage. Written interpretations and attachment metadata may remain in history.
 
 Conversation and model-operation logs, designs, and reports are saved locally under `<model root>/outputs/chat_demo_runs/`. Completed reports remain after the app stops. Do not put an API key in a chat message or share report folders without reviewing their sequence and conversation content.
 

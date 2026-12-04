@@ -1,4 +1,4 @@
-name: CT2 Studio checks and release
+name: CodonTransformer Robot checks and release
 
 on:
   push:
@@ -130,5 +130,5 @@ jobs:
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release $tag already exists; bump VERSION to publish a new version."
           else
-            gh release create "$tag" "dist/ct2-studio-v$version.zip" "dist/ct2-studio-v$version.zip.sha256" --repo "$GITHUB_REPOSITORY" --target "$CT2_SOURCE_SHA" --title "CT2 Studio v$version — software preview" --prerelease --notes-file studio/RELEASE_NOTES.md
+            gh release create "$tag" "dist/ct2-studio-v$version.zip" "dist/ct2-studio-v$version.zip.sha256" --repo "$GITHUB_REPOSITORY" --target "$CT2_SOURCE_SHA" --title "CodonTransformer Robot v$version — software preview" --prerelease --notes-file studio/RELEASE_NOTES.md
           fi

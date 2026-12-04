@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CT2 Studio: a local application with user-supplied model API connections."""
+"""CodonTransformer Robot: a local application with user-supplied model API connections."""
 from __future__ import annotations
 
 import argparse
@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import ipaddress
 import json
 import mimetypes
 import os
@@ -28,7 +29,7 @@ import ct2_core as core
 from images import IMAGE_ONLY_PROMPT, MAX_CHAT_BODY_BYTES, attachment_metadata, normalize_attachments
 from providers import ProviderConfig, ProviderError, ProviderTransport, provider_catalog, test_connection
 
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 DEFAULT_HOST = {"name": "Escherichia coli str. K-12 substr. MG1655", "id": 7917}
 EGFP = "MVSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTTGKLPVPWPTLVTTLTYGVQCFSRYPDHMKQHDFFKSAMPEGYVQERTIFFKDDGNYKTRAEVKFEGDTLVNRIELKGIDFKEDGNILGHKLEYNYNSHNVYIMADKQKNGIKVNFKIRHNIEDGSVQLADHYQQNTPIGDGPVLLPDNHYLSTQSALSKDPNEKRDHMVLLEFVTAAGITLGMDELYK"
 ISSUE_NAMES = {"homopolymer": "long runs of one nucleotide", "direct_repeat": "repeated DNA segments",
@@ -85,7 +86,8 @@ class Service:
             self.sessions[sid] = {"session_id": sid, "messages": [], "busy": False, "job": None,
                                   "error": None, "host": DEFAULT_HOST.copy(), "design": None,
                                   "designs": [], "protein": "", "pending_refinement": False,
-                                  "feedback_text": "", "feedback_design_id": None}
+                                  "feedback_text": "", "feedback_design_id": None,
+                                  "last_operation": None, "last_successful_generation": None}
             return sid
 
     def settings(self, sid):
@@ -164,7 +166,8 @@ class Service:
                 raise RuntimeError("This conversation is already working. Let the current step finish.")
             if action == "new_chat":
                 s.update(messages=[], design=None, designs=[], protein="", pending_refinement=False,
-                         feedback_text="", feedback_design_id=None, error=None, job=None)
+                         feedback_text="", feedback_design_id=None, error=None, job=None,
+                         last_operation=None, last_successful_generation=None)
                 return self.snapshot(sid)
             if not self.conversation and sid not in self.connections:
                 raise ValueError("Connect a model in Settings before starting the conversation.")
@@ -187,6 +190,7 @@ class Service:
                 raise ValueError("The expression host name is too long.")
             self._message(s, "user", text.strip(), attachments=attachments)
             s.update(busy=True, error=None, job={"id": uuid.uuid4().hex, "phase": "queued",
+                     "operation": action or "chat",
                      "label": "Preparing the conversation" if self.warming else "Waiting for the model",
                      "detail": "The local model may need a few minutes to load." if self.warming else "",
                      "started_at": now(), "_monotonic": time.monotonic()})
@@ -213,9 +217,13 @@ class Service:
                 with self.lock:
                     s = self.sessions[sid]
                     s["error"] = detail
+                    operation = s["job"].get("operation", action or "chat")
+                    component = "model_provider" if isinstance(exc, ProviderError) else "unknown"
+                    s["last_operation"] = self._operation_state(s, operation, "failed", detail, component)
                     recovery = "Your last completed design is still available. " if s["design"] else ""
-                    self._message(s, "assistant", "I couldn't complete that step. " + detail +
-                                  "\n\n" + recovery + "You can retry once the issue is resolved.")
+                    reply = self._provider_failure_reply(operation, detail, self._connection_state(s)) if component == "model_provider" else \
+                        "I couldn't complete that step. " + detail + "\n\n" + recovery + "You can retry once the issue is resolved."
+                    self._message(s, "assistant", reply)
             finally:
                 attachments.clear()
                 with self.lock:
@@ -230,20 +238,68 @@ class Service:
                     s.update(busy=False, job=None)
                 self.tasks.task_done()
 
+    def _connection_state(self, s):
+        connection = self.connections.get(s["session_id"])
+        if not connection:
+            return {"configured": bool(self.conversation), "provider": "injected" if self.conversation else "",
+                    "model": self.conversation.model if self.conversation else "", "connection_kind": "unknown"}
+        public = connection["config"].public()
+        hostname = urlparse(public.get("base_url", "")).hostname or ""
+        try:
+            loopback = ipaddress.ip_address(hostname).is_loopback
+        except ValueError:
+            loopback = hostname.lower() == "localhost"
+        return {"configured": True, "provider": public["provider"], "model": public["model"],
+                "connection_kind": "loopback_api" if loopback else "remote_api",
+                "connection_test_passed": bool(connection["tested"])}
+
+    def _operation_state(self, s, operation, status, error=None, error_component=None):
+        connection = self._connection_state(s)
+        return {"operation": operation, "status": status, "error": str(error)[:1000] if error else None,
+                "error_component": error_component, "provider": connection["provider"],
+                "model": connection["model"], "connection_kind": connection["connection_kind"], "recorded_at": now()}
+
+    def _provider_failure_reply(self, operation, error, connection):
+        labels = {item["id"]: item["label"] for item in provider_catalog()}
+        provider = labels.get(connection.get("provider"), "the selected model provider")
+        model = connection.get("model", "")
+        target = provider + (" (" + model + ")" if model else "")
+        activity = "Refinement" if operation == "refine" else "The model request"
+        retry = "Retry refinement" if operation == "refine" else "Send your message again"
+        detail = f"{activity} stopped while contacting {target}. {error}"
+        if operation == "refine":
+            detail += " Your last validated DNA was retained."
+        loaded = self.engine.health().get("ct2", {}).get("loaded") is True
+        detail += " CT2 is still loaded in CodonTransformer Robot." if loaded else " CT2 runs inside CodonTransformer Robot."
+        detail += " It does not require a separate CT2 server."
+        detail += f" {retry}, or use Test connection in Settings to check {provider}."
+        return detail
+
     def _state_for_model(self, s):
         d = s["design"]
+        ct2 = self.engine.health()["ct2"]
         return {"preferred_host": s["host"], "protein": s["protein"],
                 "design": None if not d else {"id": d["id"], "host": d["host"],
                  "protein_length_aa": d["protein_length_aa"], "length_nt": d["length_nt"],
                  "protein_preserved": d["protein_preserved"], "audit": d["audit"],
                  "operation": d["operation"], "changes_count": d.get("changes_count", 0),
+                 "status": d.get("status", "completed"), "error": d.get("error"),
+                 "error_component": d.get("error_component"),
                  "twist_status": "not_checked"},
+                "model_connection": self._connection_state(s),
+                "last_operation": copy.deepcopy(s["last_operation"]),
+                "ct2_status": {"files_available": bool(ct2.get("files_available", ct2.get("ready", False))),
+                    "loaded": ct2.get("loaded") is True, "runtime": "in_process",
+                    "last_successful_generation": copy.deepcopy(s["last_successful_generation"])},
+                "repair_scope": {"method": "local_insert_heuristics", "vendor_coordinates_mapped": False,
+                    "screenshot_context_present": any(message.get("attachments") for message in s["messages"]),
+                    "manual_feedback_present": bool(s["feedback_text"])},
                 "pending_refinement": s["pending_refinement"],
                 "manual_feedback": {"text": s["feedback_text"][:4000],
                  "matches_current_design": bool(d and s["feedback_design_id"] == d["id"])},
                 "capabilities": ["chat", "generate", "refine", "review", "attach_feedback"]
-                    if self.engine.health()["ct2"]["ready"] else ["chat"],
-                "ct2_available": self.engine.health()["ct2"]["ready"]}
+                    if ct2["ready"] else ["chat"],
+                "ct2_available": ct2["ready"]}
 
     def _turn(self, sid, text, host_query, forced_action, attachments=None):
         progress = lambda event: self._progress(sid, event)
@@ -278,6 +334,8 @@ class Service:
                 if events:
                     atomic_json(self.output_root / "sessions" / (sid + "_" + s["job"]["id"] + "_model_turn.json"), events)
         action = decision["action"]
+        with self.lock:
+            s["job"]["operation"] = action
         if action == "chat":
             with self.lock:
                 self._message(s, "assistant", decision["reply"])
@@ -320,6 +378,7 @@ class Service:
             with self.lock:
                 s["design"]["audit"] = review
                 s["pending_refinement"] = not review["local_pass"]
+                s["last_operation"] = self._operation_state(s, "review", "completed")
                 self._message(s, "assistant", self._design_reply(s["design"], review_only=True), s["design"]["id"])
             return
         if action == "refine":
@@ -347,17 +406,28 @@ class Service:
         with self.lock:
             s["design"] = design
             s["designs"].append(design)
+            s["last_operation"] = self._operation_state(s, design["operation"], design.get("status", "completed"),
+                design.get("error"), design.get("error_component"))
+            if design["operation"] == "generate" and design.get("status") not in ("failed", "interrupted"):
+                s["last_successful_generation"] = {"design_id": design["id"], "length_nt": design["length_nt"],
+                    "protein_preserved": True, "created_at": now()}
             if design.get("status") in ("failed", "interrupted"):
                 s["error"] = design.get("error") or "Refinement did not complete. The last validated DNA was retained."
             s["pending_refinement"] = not design["audit"]["local_pass"] and design.get("status") not in ("failed", "interrupted", "stalled", "round_limit")
-            self._message(s, "assistant", self._design_reply(design), design["id"])
+            vendor_context = bool(s["feedback_text"] or any(message.get("attachments") for message in s["messages"]))
+            self._message(s, "assistant", self._design_reply(design, connection=self._connection_state(s),
+                unmapped_vendor_context=vendor_context), design["id"])
             transcript = copy.deepcopy(s["messages"])
         atomic_json(self.output_root / design["report_id"] / "conversation.json", transcript)
 
-    def _design_reply(self, design, review_only=False):
+    def _design_reply(self, design, review_only=False, connection=None, unmapped_vendor_context=False):
         audit = design["audit"]
         if design.get("status") in ("failed", "interrupted") and not review_only:
-            intro = "The refinement stopped before completion. " + str(design.get("error") or "See the report for details.") + " I've retained the last validated DNA."
+            intro = self._provider_failure_reply("refine", design["error"], connection or {}) if design.get("error_component") == "model_provider" else \
+                "The refinement stopped before completion. " + str(design.get("error") or "See the report for details.") + " I've retained the last validated DNA."
+            accepted = design.get("changes_count", 0)
+            if type(accepted) is int and accepted > 0:
+                intro += f" The retained candidate includes {accepted} accepted synonymous codon changes from this attempt; the complete protein is preserved."
         elif review_only:
             intro = "I've checked the current DNA again."
         elif design["operation"] == "refine":
@@ -365,12 +435,14 @@ class Service:
             intro = f"The repair changed {count} codons and preserved the complete protein." if count else "The repair didn't find an acceptable improvement, so I've kept the previous DNA."
         else:
             intro = f"CT2 generated {design['length_nt']} bases of coding DNA for your {design['protein_length_aa']}-amino-acid protein, including a terminal stop codon. The translation matches your input exactly."
+        if design["operation"] == "refine" and unmapped_vendor_context and not review_only:
+            intro += "\n\nThis attempt uses local checks on the coding insert. Screenshot and vendor coordinates have not been mapped to it, so this is not a targeted repair of the reported Twist regions."
         concerns = list(dict.fromkeys(ISSUE_NAMES.get(i["kind"], i["kind"].replace("_", " ")) for i in audit["issues"]))
         if concerns:
             next_step = ("The search stopped with concerns remaining. We can inspect those regions and compare the candidate with actual Twist feedback before choosing another edit."
                          if design.get("status") in ("failed", "interrupted", "stalled", "round_limit") and not review_only
                          else "Would you like me to try a synonymous repair?")
-            return intro + "\n\nThe local review flagged " + ", ".join(concerns) + ". Select a region below to inspect it. These are potential synthesis concerns; Twist has not assessed this candidate.\n\n" + next_step
+            return intro + "\n\nThe local review flagged " + ", ".join(concerns) + ". Select a region below to inspect it. These local checks do not establish Twist acceptance.\n\n" + next_step
         return intro + "\n\nThe local checks didn't flag any remaining concerns under this demo's rules. You can copy the DNA or open the report. A fresh Twist assessment is still needed before treating it as accepted for synthesis."
 
     def health(self, sid=None):
@@ -411,7 +483,7 @@ class LocalServer(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "CT2Studio/" + VERSION
+    server_version = "CodonTransformerRobot/" + VERSION
 
     def log_message(self, *args):
         pass
@@ -475,11 +547,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._send({"matches": self.server.service.engine.hosts(query) if ready else [], "default_host": DEFAULT_HOST}, sid=sid)
             elif route.path.startswith("/download/"):
                 self._download(route.path, sid)
-            elif route.path in ("/", "/index.html", "/style.css", "/app.js"):
+            elif route.path in ("/", "/index.html", "/style.css", "/app.js", "/codontransformer-logo.png"):
                 name = "index.html" if route.path == "/" else route.path[1:]
                 path = self.server.web_root / name
                 mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
-                self._send(path.read_bytes(), content_type=mime + "; charset=utf-8", sid=sid)
+                content_type = mime if mime.startswith("image/") else mime + "; charset=utf-8"
+                self._send(path.read_bytes(), content_type=content_type, sid=sid)
             else:
                 self._send({"error": "Not found"}, 404)
         except (ValueError, OSError, KeyError) as exc:
@@ -554,7 +627,7 @@ def main():
     parser.add_argument("--port", type=int, default=11436)
     parser.add_argument("--no-warmup", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--device", choices=("auto", "cpu", "mps", "cuda"), default="auto")
-    parser.add_argument("--open-browser", action="store_true", help="Open CT2 Studio in your default browser")
+    parser.add_argument("--open-browser", action="store_true", help="Open CodonTransformer Robot in your default browser")
     args = parser.parse_args()
     if not 1024 <= args.port <= 65535:
         parser.error("Choose a port between 1024 and 65535.")
@@ -562,15 +635,15 @@ def main():
     try:
         server = LocalServer(("127.0.0.1", args.port), service)
     except OSError as exc:
-        raise SystemExit(f"Could not open local port {args.port}: {exc}. Another CT2 Studio instance may already be running.")
-    print(f"\nCT2 Studio is serving at http://127.0.0.1:{args.port}\nKeep this terminal open during the demo. Press Ctrl+C to stop.\n", flush=True)
+        raise SystemExit(f"Could not open local port {args.port}: {exc}. Another CodonTransformer Robot instance may already be running.")
+    print(f"\nCodonTransformer Robot is serving at http://127.0.0.1:{args.port}\nKeep this terminal open during the demo. Press Ctrl+C to stop.\n", flush=True)
     if args.open_browser:
         import webbrowser
         webbrowser.open(f"http://127.0.0.1:{args.port}")
     try:
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
-        print("\nCT2 Studio stopped. Completed reports remain on disk.", flush=True)
+        print("\nCodonTransformer Robot stopped. Completed reports remain on disk.", flush=True)
     finally:
         server.server_close()
 

@@ -1,4 +1,4 @@
-"""Model conversation and validated intentions for CT2 Studio.
+"""Model conversation and validated intentions for CodonTransformer Robot.
 
 This module never generates DNA or invokes CT2. The application executes a
 validated intention and displays its verified result separately from chat prose.
@@ -31,7 +31,7 @@ SCHEMA = {
     "required": ["action", "reply", "protein", "host_query"],
 }
 
-SYSTEM = """You are the conversational biologist in CT2 Studio, working with a colleague.
+SYSTEM = """You are the conversational biologist in CodonTransformer Robot, working with a colleague.
 Be warm, natural and concise. A greeting deserves a greeting; ordinary biology questions
 deserve an explanation. Do not turn every conversation into a design workflow.
 You can request these application actions by returning one structured JSON object:
@@ -69,6 +69,28 @@ Check CURRENT_STATE.ct2_available before requesting generate or refine. If it is
 normal conversation is still available, but ask the colleague to install and configure
 the CT2 model files in Settings before generating or refining DNA. Do not claim to have
 run CT2 or offer invented sequence results when the model files are unavailable.
+CT2 inference runs inside CodonTransformer Robot, not in a separate CT2 server. Do not invent a
+server to start or a URL to connect. CURRENT_STATE.ct2_status distinguishes available
+files from an actually loaded adapter and records successful generation when verified.
+CURRENT_STATE.model_connection identifies the selected language-model provider and whether
+its endpoint is remote or loopback. A failure with error_component=model_provider concerns
+that provider request, not the CT2 checkpoint or inference process. Name the recorded provider
+and suggest retrying that request or using Test connection; do not recommend reinstalling CT2
+or starting a CT2 server because a cloud-model request failed. Use last_operation and design
+status to explain whether refinement completed and whether the validated DNA was retained.
+A previous failure is historical evidence, not proof the connection is still down. A successful
+connection test also does not guarantee every later request succeeds. An explicit request to
+retry a failed refinement may request refine again; never retry or change DNA on your own.
+You are answering through the selected model connection on this turn; do not describe an old
+503 as a continuing outage just because it is in history. last_operation describes an earlier
+attempt. A failed refinement can retain accepted improvements: use changes_count
+and the verified current design, and never assume the original DNA was restored after an error.
+CURRENT_STATE.repair_scope describes what the application can actually target. When
+vendor_coordinates_mapped is false, refinement uses local coding-insert checks; screenshot
+interpretation is not validated repair targets. Do not claim Twist's reported regions were
+targeted or its warnings fixed. Before claiming a vendor-specific repair, ask for exact report
+text and the submitted construct or a validated insert mapping. A vector name cannot establish
+an offset, and coordinates beyond the current insert length cannot be used as insert positions.
 Return exactly action, reply, protein and host_query. reply is plain prose, not JSON or HTML.
 Keep replies around 1-3 short paragraphs. Do not include private chain-of-thought.
 """
@@ -160,6 +182,10 @@ def refinement_authorized(text, state):
     if not state.get("design") or _negative(value) or _explanation_question(value):
         return False
     acknowledgement = re.sub(r"\s+", " ", re.sub(r"[,.!?;:]", " ", value)).strip()
+    last = state.get("last_operation") or {}
+    if (last.get("operation") == "refine" and last.get("status") in ("failed", "interrupted")
+            and re.fullmatch(r"(?:(?:please|can you|could you) )?(?:retry|try again|try it again|retry refinement|retry the refinement|try the refinement again)(?: please)?", acknowledgement)):
+        return True
     if state.get("pending_refinement") and re.fullmatch(
             r"(?:(?:yes|yeah|yep|ok|okay|sure|yez)(?: (?:please|go ahead|do it|please do|let's do it|lets do it))*|"
             r"go ahead|please do|do it|let's do it|lets do it)", acknowledgement):
@@ -212,11 +238,37 @@ def _compact_state(state):
         audit = design.get("audit", {})
         result["design"] = {key: design[key] for key in ("id", "host", "length_nt", "protein_length_aa",
                 "protein_preserved", "operation", "changes_count", "twist_status") if key in design}
+        for key, maximum in (("status", 40), ("error", 1000), ("error_component", 40)):
+            if isinstance(design.get(key), str):
+                result["design"][key] = design[key][:maximum]
         result["design"]["local_audit"] = {
             "local_pass": audit.get("local_pass"), "metrics": audit.get("metrics", {}),
             "issues": audit.get("issues", [])[:8], "targets": audit.get("targets", {})}
     else:
         result["design"] = None
+    for section, fields in (
+            ("model_connection", (("provider", 40), ("model", 200), ("connection_kind", 40))),
+            ("last_operation", (("operation", 40), ("status", 40), ("error", 1000), ("error_component", 40),
+                                ("provider", 40), ("model", 200), ("connection_kind", 40), ("recorded_at", 64))),
+            ("repair_scope", (("method", 60),))):
+        record = state.get(section)
+        if isinstance(record, dict):
+            result[section] = {key: record[key][:maximum] for key, maximum in fields if isinstance(record.get(key), str)}
+            for key in ("configured", "connection_test_passed", "vendor_coordinates_mapped",
+                        "screenshot_context_present", "manual_feedback_present"):
+                if type(record.get(key)) is bool:
+                    result[section][key] = record[key]
+    ct2 = state.get("ct2_status")
+    if isinstance(ct2, dict):
+        result["ct2_status"] = {key: ct2[key] for key in ("files_available", "loaded") if type(ct2.get(key)) is bool}
+        result["ct2_status"]["runtime"] = "in_process"
+        generation = ct2.get("last_successful_generation")
+        if isinstance(generation, dict):
+            result["ct2_status"]["last_successful_generation"] = {
+                key: generation[key][:64] for key in ("design_id", "created_at") if isinstance(generation.get(key), str)}
+            if type(generation.get("length_nt")) is int and 0 < generation["length_nt"] <= 1530:
+                result["ct2_status"]["last_successful_generation"]["length_nt"] = generation["length_nt"]
+            result["ct2_status"]["last_successful_generation"]["protein_preserved"] = generation.get("protein_preserved") is True
     feedback = state.get("feedback_text", state.get("manual_feedback", ""))
     if isinstance(feedback, dict):
         result["manual_feedback_matches_current_design"] = bool(feedback.get("matches_current_design"))

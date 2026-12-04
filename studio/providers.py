@@ -1,4 +1,4 @@
-"""User-owned model connections for CT2 Studio, using only Python's standard library.
+"""User-owned model connections for CodonTransformer Robot, using only Python's standard library.
 
 API keys live in ProviderConfig objects held in memory. public() is the only
 representation intended for UI responses or provenance. The callable transport
@@ -8,10 +8,15 @@ validators which decide whether a model action is allowed.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import errno
+from http.client import IncompleteRead, RemoteDisconnected
 import ipaddress
 import json
 import math
 import re
+import socket
+import ssl
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -21,6 +26,13 @@ from images import normalize_attachments
 
 class ProviderError(RuntimeError):
     """A safe, user-facing provider failure, without credentials or raw bodies."""
+
+    error_component = "model_provider"
+
+    def __init__(self, message, *, category=None, provider=None):
+        super().__init__(message)
+        self.category = category
+        self.provider = provider
 
 
 _CATALOG = (
@@ -42,6 +54,7 @@ _PROVIDERS = {item["id"]: item for item in _CATALOG}
 _MODES = {"json_schema", "json_object", "text"}
 _ERROR_BODY_LIMIT = 16_384
 _ERROR_DETAIL_LIMIT = 512
+_CONNECTION_RETRY_DELAY = 0.5
 
 
 def provider_catalog():
@@ -191,13 +204,83 @@ def _http_error_detail(error, secret):
         if len(detail) > _ERROR_DETAIL_LIMIT:
             detail = detail[:_ERROR_DETAIL_LIMIT] + "..."
         return detail
-    except (OSError, ValueError, TypeError, UnicodeError, RecursionError, AttributeError):
+    except (OSError, IncompleteRead, ValueError, TypeError, UnicodeError, RecursionError, AttributeError):
         return ""
     finally:
         try:
             error.close()
         except (OSError, ValueError):
             pass
+
+
+def _network_category(error):
+    """Classify exception types/numeric codes without reading private messages."""
+    seen = set()
+    while isinstance(error, URLError) and id(error) not in seen:
+        seen.add(id(error))
+        error = error.reason
+    codes = [value for value in (getattr(error, "errno", None), getattr(error, "winerror", None),
+                                 error if type(error) is int else None) if type(value) is int]
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return "tls_certificate", False
+    if isinstance(error, socket.gaierror):
+        return "dns", False
+    if isinstance(error, TimeoutError) or any(code in {errno.ETIMEDOUT, 10060} for code in codes):
+        return "timeout", False
+    if isinstance(error, ssl.SSLEOFError):
+        return "tls_eof", True
+    if isinstance(error, IncompleteRead):
+        return "incomplete_response", True
+    reset_codes = {errno.ECONNRESET, errno.ECONNABORTED, errno.EPIPE, 10052, 10053, 10054}
+    if hasattr(errno, "ENETRESET"):
+        reset_codes.add(errno.ENETRESET)
+    if isinstance(error, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, RemoteDisconnected)) or any(code in reset_codes for code in codes):
+        return "connection_reset", True
+    if isinstance(error, ssl.SSLError):
+        return "tls", False
+    if isinstance(error, ConnectionRefusedError) or any(code in {errno.ECONNREFUSED, 10061} for code in codes):
+        return "connection_refused", False
+    return "network", False
+
+
+def _local_provider(config):
+    hostname = urlsplit(config.base_url).hostname
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return hostname == "localhost"
+
+
+def _provider_name(config):
+    if config.provider == "compatible":
+        return "Your local language-model API" if _local_provider(config) else "Your configured model API"
+    if config.provider == "ollama":
+        return "Ollama"
+    return _PROVIDERS[config.provider]["label"]
+
+
+def _network_error(config, category, attempts=1):
+    summaries = {
+        "dns": "its API address could not be resolved (DNS failure).",
+        "tls_certificate": "the secure connection's certificate could not be verified.",
+        "tls": "the secure TLS connection failed.",
+        "tls_eof": "the secure TLS connection closed unexpectedly.",
+        "connection_reset": "the connection was interrupted before a complete response arrived.",
+        "incomplete_response": "the connection closed before the full response arrived.",
+        "timeout": "the request timed out before a complete response arrived.",
+        "connection_refused": "the connection was refused.",
+        "network": "the request could not reach the provider.",
+    }
+    message = _provider_name(config) + " connection failed: " + summaries[category]
+    if attempts > 1:
+        message += " The same request failed again after one retry."
+    if config.provider in {"ollama", "compatible"} and _local_provider(config):
+        message += " Check that your local language-model server is running and that its API address is correct."
+    elif category == "tls_certificate":
+        message += " Check this computer's certificate trust and the provider connection."
+    else:
+        message += " Check your internet connection and the provider's service status."
+    return ProviderError(message, category=category, provider=config.provider)
 
 
 class ProviderTransport:
@@ -276,7 +359,7 @@ class ProviderTransport:
             if system:
                 body["system"] = system
             if cfg.structured_output == "json_schema" and schema:
-                body["tools"] = [{"name": "ct2_response", "description": "Return the requested CT2 Studio JSON response.", "input_schema": schema}]
+                body["tools"] = [{"name": "ct2_response", "description": "Return the requested CodonTransformer Robot JSON response.", "input_schema": schema}]
                 body["tool_choice"] = {"type": "tool", "name": "ct2_response"}
             headers.update({"x-api-key": cfg.api_key, "anthropic-version": "2023-06-01"})
             return cfg.base_url + "/messages", body, headers
@@ -300,37 +383,47 @@ class ProviderTransport:
         image_values = [attachment["data_base64"] for message in payload["messages"]
                         for attachment in (message.get("attachments") or [])]
         request = Request(url, data=json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8"), headers=headers, method="POST")
-        try:
-            with self.opener.open(request, timeout=timeout) as response:
-                raw = response.read(2_000_001)
-            if len(raw) > 2_000_000:
-                raise ProviderError("The model response exceeded the size limit.")
-            data = json.loads(raw.decode("utf-8"))
-        except HTTPError as exc:
-            code = exc.code
-            detail = _http_error_detail(exc, self.config.api_key)
-            # A provider may reflect input image data, including partial data,
-            # in its error body. Retain status guidance without that body.
-            if image_values:
-                detail = ""
-            advice = {
-                400: "Check the model ID and output mode. Some models need JSON-object or prompted JSON mode.",
-                401: "Check your API key.", 403: "Check account access, permissions and regional availability.",
-                404: "Check the model ID and API base URL.",
-                429: "Your provider's quota or rate limit was reached. Check API billing or retry later.",
-                503: "The service or selected model is temporarily unavailable. Retry later, or choose another model available in your API account.",
-            }.get(code, "The provider could not complete the request. Retry later or check its status.")
-            if image_values and code in {400, 404, 413, 415, 422}:
-                advice += " For screenshots, choose a model that supports image input, or remove the attachments and paste the report text. Check the provider's image size limits too."
-            if detail:
-                advice += " Provider details: " + detail
-            raise ProviderError(f"Model provider returned HTTP {code}. {advice}") from None
-        except (URLError, OSError) as exc:
-            if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
-                raise ProviderError("The model provider timed out before completing the response. Check your connection, then retry or choose another model available in your API account.") from None
-            raise ProviderError("Could not reach the model provider. Check the connection, API address and local model server.") from None
-        except (ValueError, UnicodeError):
-            raise ProviderError("The model provider returned an unreadable response. Check the API address and model compatibility.") from None
+        deadline = time.monotonic() + timeout
+        for attempt in range(2):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _network_error(self.config, "timeout") from None
+            try:
+                with self.opener.open(request, timeout=remaining) as response:
+                    raw = response.read(2_000_001)
+                if len(raw) > 2_000_000:
+                    raise ProviderError("The model response exceeded the size limit.")
+                data = json.loads(raw.decode("utf-8"))
+                break
+            except HTTPError as exc:
+                code = exc.code
+                detail = _http_error_detail(exc, self.config.api_key)
+                # A provider may reflect input image data, including partial
+                # data, in an error body. Keep status guidance without that body.
+                if image_values:
+                    detail = ""
+                advice = {
+                    400: "Check the model ID and output mode. Some models need JSON-object or prompted JSON mode.",
+                    401: "Check your API key.", 403: "Check account access, permissions and regional availability.",
+                    404: "Check the model ID and API base URL.",
+                    429: "Your provider's quota or rate limit was reached. Check API billing or retry later.",
+                    503: "The service or selected model is temporarily unavailable. Retry later, or choose another model available in your API account.",
+                }.get(code, "The provider could not complete the request. Retry later or check its status.")
+                if image_values and code in {400, 404, 413, 415, 422}:
+                    advice += " For screenshots, choose a model that supports image input, or remove the attachments and paste the report text. Check the provider's image size limits too."
+                if detail:
+                    advice += " Provider details: " + detail
+                raise ProviderError(f"{_provider_name(self.config)} returned HTTP {code}. {advice}",
+                                    category="http", provider=self.config.provider) from None
+            except (URLError, OSError, RemoteDisconnected, IncompleteRead) as exc:
+                category, retryable = _network_category(exc)
+                if attempt == 0 and retryable and deadline - time.monotonic() > _CONNECTION_RETRY_DELAY:
+                    time.sleep(_CONNECTION_RETRY_DELAY)
+                    continue
+                raise _network_error(self.config, category, attempt + 1) from None
+            except (ValueError, UnicodeError):
+                raise ProviderError(f"{_provider_name(self.config)} returned an unreadable response. Check the API address and model compatibility.",
+                                    category="response", provider=self.config.provider) from None
         result = self._normalize(data)
         for value in image_values:
             result = _redact(result, value)

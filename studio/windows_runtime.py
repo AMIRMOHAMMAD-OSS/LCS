@@ -17,7 +17,7 @@ _RUNTIME_HANDLES = {}
 _RUNTIME_LOCK = threading.Lock()
 _RUNTIME_RECOVERY = (
     "Install or repair the Microsoft Visual C++ x64 Redistributable, "
-    "then restart CT2 Studio. No DLL files were copied or replaced."
+    "then restart CodonTransformer Robot. No DLL files were copied or replaced."
 )
 
 

@@ -23,7 +23,7 @@ import ct2_core as core
 
 DEFAULT_HOST = {"name": core._CT2_HOST, "id": 7917}
 AMINO_ACIDS = frozenset("ACDEFGHIKLMNPQRSTVWY")
-VERSION = "ct2-studio-public-demo-0.2.3"
+VERSION = "ct2-studio-public-demo-0.2.4"
 K12_ALIASES = frozenset({
     "ecoli", "escherichiacoli", "k12", "mg1655", "ecolik12", "escherichiacolik12",
     "ecolik12mg1655", "escherichiacolik12mg1655",
@@ -223,7 +223,8 @@ class Engine:
                 "candidate_model.py", "candidate_collator.py", "SHA256SUMS",
                 "source/CodonTransformerTokenizer.json", "source/species_to_id.json")]
         missing = [path.name for path in files if not path.is_file()]
-        ct2 = {"ready": not missing, "loaded": self._adapter is not None,
+        ct2 = {"ready": not missing, "files_available": not missing,
+               "loaded": self._adapter is not None, "runtime": "in_process",
                "detail": "Frozen CT2 is loaded." if self._adapter is not None else
                          "CT2 files are available; hashes are checked before first inference." if not missing else
                          "CT2 setup is incomplete. Place the checkpoint under your model folder's checkpoints/ directory. Missing: " + ", ".join(missing),
@@ -337,18 +338,27 @@ class Engine:
                              "application": VERSION, "core_sha256": core._ct2_sha256(Path(core.__file__))}
             data = core.run_repair(dna, directory, configuration, planner, lambda: _RunAdapter(adapter))
             candidate = data["current_dna"]
+            # run_repair preserves the controlled exception type prefix. A
+            # provider failure does not invalidate the cached CT2 adapter.
+            error = data.get("error")
+            error_component = "model_provider" if isinstance(error, str) and error.startswith("ProviderError:") else "unknown" if error else None
+            repair_scope = {"method": "local_insert_heuristics", "vendor_coordinates_mapped": False}
             provenance = {"application": VERSION, "created_at": _utc(), "operation": "llm_guided_ct2_refinement",
                           "translation_code": "standard genetic code",
                           "source_design_id": design["id"], "source_dna_sha256": _sha(dna),
                           "ct2": dict(adapter.provenance), "ct2_forward_calls": data["ct2_forward_calls"],
                           "llm": llm, "rounds": len(data["rounds"]), "status": data["status"],
                           "elapsed_seconds": data["elapsed_seconds"], "dna_sha256": _sha(candidate),
-                          "protein_sha256": _sha(protein), "manual_feedback_supplied": bool(feedback_text)}
+                          "protein_sha256": _sha(protein), "manual_feedback_supplied": bool(feedback_text),
+                          "error_component": error_component, "repair_scope": dict(repair_scope)}
             new_design = self._design(candidate, protein, host, report_id, "refine", provenance, dna)
             new_design["status"] = data["status"]
-            new_design["error"] = data.get("error")
+            new_design["error"] = error
+            new_design["error_component"] = error_component
+            data["error_component"] = error_component
             data["chat_demo"] = {"design_id": report_id, "source_design_id": design["id"], "host": host,
-                                 "protein": protein, "manual_feedback_used_as": "unverified context only" if feedback_text else "not supplied"}
+                                 "protein": protein, "manual_feedback_used_as": "unverified context only" if feedback_text else "not supplied",
+                                 "error_component": error_component, "repair_scope": dict(repair_scope)}
             core._dump(directory / "report.json", data)
             self._finalize_files(new_design, directory, preserve_changes=True)
             _progress(progress, "complete", "Refinement report is ready", core.STATUS_LABELS.get(data["status"], data["status"]))
@@ -402,9 +412,9 @@ class Engine:
             ["Longest non-overlapping direct repeat", f"{metrics['direct_repeat_max_nt']} nt"],
             ["Local issue groups", metrics["issue_count"]]])
         e = html.escape
-        body = f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CT2 Studio design report</title>
+        body = f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CodonTransformer Robot design report</title>
 <style>body{{font:16px/1.6 system-ui,sans-serif;color:#193149;background:#f3f6fa;margin:0}}main{{max-width:1050px;margin:auto;padding:36px 22px}}h1{{line-height:1.2}}h2{{font-size:21px}}section{{background:white;padding:24px;border:1px solid #dfe6ee;border-radius:14px;margin:20px 0}}.badge{{background:#fff4db;padding:12px 16px;border-radius:8px}}.muted{{color:#62738a}}.table-wrap{{overflow:auto}}table{{border-collapse:collapse;width:100%;font-size:14px}}th,td{{text-align:left;vertical-align:top;padding:10px;border-bottom:1px solid #e5eaf2}}th{{background:#eef3fa}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#f4f7fb;padding:16px;border-radius:9px;font-size:13px}}a{{color:#244fc3}}.sequence{{letter-spacing:.04em}}@media print{{body{{background:white}}section{{break-inside:avoid}}}}</style></head><body><main>
-<p class="muted">CT2 STUDIO · DESIGN REPORT</p><h1>Protein to host-conditioned DNA</h1><p>{e(design['host']['name'])} · CT2 host index {design['host']['id']}</p>
+<p class="muted">CODONTRANSFORMER ROBOT · DESIGN REPORT</p><h1>Protein to host-conditioned DNA</h1><p>{e(design['host']['name'])} · CT2 host index {design['host']['id']}</p>
 <div class="badge"><strong>Local sequence review complete.</strong> Twist assessment has not been performed.</div>
 <section><h2>What happened</h2><p>The submitted protein was encoded with amino-acid-specific mask tokens. Frozen CT2 produced codon logits conditioned on the chosen host. At each position, decoding selected the highest-scoring codon among those encoding the required amino acid. An independent standard-code translation then confirmed exact protein preservation.</p><p>One CT2 forward pass was performed. No model was trained, and the local review did not submit DNA to Twist.</p>{measurements}</section>
 <section><h2>Potential synthesis concerns</h2><p>These are local heuristics on the coding insert. They are not vendor warnings or a prediction of vendor acceptance.</p>{issues_html}<details><summary>Exact local thresholds</summary><pre>{e(json.dumps(core.LIMITS,indent=2))}</pre></details></section>

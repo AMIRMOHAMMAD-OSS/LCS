@@ -1,9 +1,13 @@
 """Offline provider tests: request contracts, user-key isolation and failures."""
 import base64
+import errno
+from http.client import IncompleteRead, RemoteDisconnected
 import io
 import json
 from pathlib import Path
 import struct
+import socket
+import ssl
 import sys
 import unittest
 from unittest.mock import patch
@@ -74,6 +78,23 @@ class ErrorBody(io.BytesIO):
         if self.read_error:
             raise self.read_error
         return super().read(size)
+
+
+class SequenceOpener:
+    def __init__(self, *outcomes):
+        self.outcomes = iter(outcomes)
+        self.calls = []
+        self.responses = []
+
+    def open(self, request, timeout):
+        self.calls.append((request, timeout))
+        outcome = next(self.outcomes)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        response = outcome if hasattr(outcome, "read") else io.BytesIO(
+            outcome if isinstance(outcome, bytes) else json.dumps(outcome).encode())
+        self.responses.append(response)
+        return response
 
 
 class ProviderConfigTest(unittest.TestCase):
@@ -152,7 +173,8 @@ class ProviderTransportTest(unittest.TestCase):
         self.assertIs(body["store"], False)
         self.assertNotIn("think", body)
         self.assertNotIn("temperature", body)
-        self.assertEqual(timeout, 30)
+        self.assertGreater(timeout, 0)
+        self.assertLessEqual(timeout, 30)
         self.assertEqual(result["eval_count"], 8)
         self.assertEqual(json.loads(result["message"]["content"]), {"status": "ok"})
 
@@ -416,6 +438,14 @@ class ProviderTransportTest(unittest.TestCase):
         self.assertIn("Check your API key", message)
         self.assertNotIn("Provider details:", message)
 
+    def test_incomplete_http_error_body_keeps_http_status_without_retry(self):
+        with patch("providers.time.sleep") as sleep:
+            message = self.http_failure(b"", read_error=IncompleteRead(KEY.encode(), 100), code=503)
+        sleep.assert_not_called()
+        self.assertIn("Google Gemini returned HTTP 503", message)
+        self.assertIn("temporarily unavailable", message)
+        self.assertNotIn("Provider details:", message)
+
     def test_http_error_normalizes_control_characters(self):
         raw = json.dumps({"error": {"message": "Too\nmany\trequests\x00now", "status": " UNAVAILABLE "}}).encode()
         message = self.http_failure(raw)
@@ -432,6 +462,137 @@ class ProviderTransportTest(unittest.TestCase):
                 self.assertIn("timed out", str(caught.exception))
                 self.assertNotIn(KEY, str(caught.exception))
                 self.assertEqual(len(opener.calls), 1)
+
+    def test_confirmed_dropped_connections_retry_same_request_once(self):
+        windows_error = OSError(KEY)
+        windows_error.winerror = 10054
+        errors = [ConnectionResetError(errno.ECONNRESET, KEY), ConnectionAbortedError(KEY),
+                  BrokenPipeError(KEY), RemoteDisconnected(KEY), IncompleteRead(KEY.encode(), 100),
+                  ssl.SSLEOFError(ssl.SSL_ERROR_EOF, KEY), URLError(ConnectionResetError(10054, KEY)),
+                  URLError(OSError(10053, KEY)), URLError(windows_error)]
+        for error in errors:
+            with self.subTest(error=type(error).__name__):
+                opener = SequenceOpener(error, completion())
+                with patch("providers.time.sleep") as sleep:
+                    result = ProviderTransport(cfg("gemini"), opener=opener)(PAYLOAD, 30)
+                self.assertEqual(json.loads(result["message"]["content"]), {"status": "ok"})
+                sleep.assert_called_once_with(0.5)
+                self.assertEqual(len(opener.calls), 2)
+                first, second = [entry[0] for entry in opener.calls]
+                self.assertIs(first, second)
+                self.assertEqual(json.loads(second.data)["model"], "test-model")
+                self.assertEqual(second.full_url, "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
+                self.assertTrue(all(response.closed for response in opener.responses))
+
+    def test_dropped_connection_retry_stops_after_two_attempts(self):
+        opener = SequenceOpener(ConnectionResetError(KEY), URLError(ConnectionAbortedError(KEY)), completion())
+        with patch("providers.time.sleep") as sleep, self.assertRaises(ProviderError) as caught:
+            ProviderTransport(cfg("gemini"), opener=opener)(PAYLOAD)
+        self.assertEqual(len(opener.calls), 2)
+        sleep.assert_called_once_with(0.5)
+        self.assertEqual(caught.exception.category, "connection_reset")
+        self.assertEqual(caught.exception.provider, "gemini")
+        self.assertEqual(caught.exception.error_component, "model_provider")
+        self.assertIn("Google Gemini", str(caught.exception))
+        self.assertIn("after one retry", str(caught.exception))
+        self.assertNotIn(KEY, repr(caught.exception))
+        self.assertNotIn("local", str(caught.exception).lower())
+
+    def test_incomplete_read_closes_each_response_and_redacts_after_retry(self):
+        picture = screenshot()
+        broken = ErrorBody(read_error=IncompleteRead((KEY + picture["data_base64"]).encode(), 100))
+        content = json.dumps({"reply": picture["data_base64"], "key": KEY})
+        opener = SequenceOpener(broken, completion(content))
+        with patch("providers.time.sleep"):
+            result = ProviderTransport(cfg("gemini"), opener=opener)(image_payload(picture))
+        self.assertTrue(broken.closed)
+        self.assertTrue(all(response.closed for response in opener.responses))
+        self.assertEqual(json.loads(result["message"]["content"]), {"reply": "[redacted]", "key": "[redacted]"})
+
+    def test_retry_uses_remaining_original_timeout_budget(self):
+        opener = SequenceOpener(ConnectionResetError(KEY), completion())
+        with patch("providers.time.monotonic", side_effect=[100.0, 100.0, 102.0, 102.5]), patch("providers.time.sleep") as sleep:
+            ProviderTransport(cfg(), opener=opener)(PAYLOAD, 10)
+        self.assertEqual([timeout for _, timeout in opener.calls], [10.0, 7.5])
+        sleep.assert_called_once_with(0.5)
+
+    def test_no_retry_when_original_timeout_budget_cannot_fit_backoff(self):
+        opener = SequenceOpener(ConnectionResetError(KEY), completion())
+        with patch("providers.time.monotonic", side_effect=[100.0, 100.0, 109.8]), patch("providers.time.sleep") as sleep:
+            with self.assertRaises(ProviderError) as caught:
+                ProviderTransport(cfg(), opener=opener)(PAYLOAD, 10)
+        self.assertEqual(len(opener.calls), 1)
+        sleep.assert_not_called()
+        self.assertEqual(caught.exception.category, "connection_reset")
+
+    def test_expired_budget_does_not_start_second_request(self):
+        opener = SequenceOpener(ConnectionResetError(KEY), completion())
+        with patch("providers.time.monotonic", side_effect=[100.0, 100.0, 101.0, 111.0]), patch("providers.time.sleep"):
+            with self.assertRaises(ProviderError) as caught:
+                ProviderTransport(cfg(), opener=opener)(PAYLOAD, 10)
+        self.assertEqual(len(opener.calls), 1)
+        self.assertEqual(caught.exception.category, "timeout")
+        self.assertNotIn("failed again", str(caught.exception))
+
+    def test_permanent_or_unknown_network_failures_never_retry(self):
+        cases = [(ssl.SSLCertVerificationError(1, KEY), "tls_certificate"),
+                 (URLError(ssl.SSLCertVerificationError(1, KEY)), "tls_certificate"),
+                 (ssl.SSLError(ssl.SSL_ERROR_SSL, KEY), "tls"),
+                 (socket.gaierror(socket.EAI_NONAME, KEY), "dns"),
+                 (URLError(socket.gaierror(socket.EAI_AGAIN, KEY)), "dns"),
+                 (TimeoutError(KEY), "timeout"), (URLError(OSError(10060, KEY)), "timeout"),
+                 (ConnectionRefusedError(errno.ECONNREFUSED, KEY), "connection_refused"),
+                 (PermissionError(errno.EACCES, KEY), "network"), (OSError(KEY), "network"),
+                 (URLError(KEY + " connection reset"), "network")]
+        for error, category in cases:
+            with self.subTest(error=type(error).__name__, category=category):
+                opener = SequenceOpener(error, completion())
+                with patch("providers.time.sleep") as sleep, self.assertRaises(ProviderError) as caught:
+                    ProviderTransport(cfg("gemini"), opener=opener)(PAYLOAD)
+                self.assertEqual(len(opener.calls), 1)
+                sleep.assert_not_called()
+                self.assertEqual(caught.exception.category, category)
+                self.assertEqual(caught.exception.provider, "gemini")
+                self.assertIn("Google Gemini", str(caught.exception))
+                self.assertNotIn(KEY, repr(caught.exception))
+                self.assertNotIn("local", str(caught.exception).lower())
+
+    def test_http_and_malformed_responses_never_retry(self):
+        for status in (400, 401, 403, 404, 429, 503):
+            with self.subTest(status=status):
+                body = ErrorBody(b'{}')
+                error = HTTPError("https://example.test/" + KEY, status, KEY, {}, body)
+                opener = SequenceOpener(error, completion())
+                with patch("providers.time.sleep") as sleep, self.assertRaises(ProviderError) as caught:
+                    ProviderTransport(cfg("gemini"), opener=opener)(PAYLOAD)
+                self.assertEqual(len(opener.calls), 1)
+                self.assertTrue(body.closed)
+                sleep.assert_not_called()
+                self.assertEqual(caught.exception.category, "http")
+                self.assertIn("Google Gemini returned HTTP", str(caught.exception))
+        for response in (b"not JSON", b"\xff", [], completion(finish_reason="length")):
+            with self.subTest(response_type=type(response).__name__):
+                opener = SequenceOpener(response, completion())
+                with patch("providers.time.sleep") as sleep, self.assertRaises(ProviderError):
+                    ProviderTransport(cfg(), opener=opener)(PAYLOAD)
+                self.assertEqual(len(opener.calls), 1)
+                self.assertTrue(all(response.closed for response in opener.responses))
+                sleep.assert_not_called()
+
+    def test_local_language_model_server_advice_only_for_loopback(self):
+        cases = [(cfg("ollama", api_key=""), True),
+                 (cfg("compatible", base_url="http://127.0.0.1:8000/v1"), True),
+                 (cfg("compatible", base_url="http://[::1]:8000/v1"), True),
+                 (cfg("compatible"), False),
+                 (cfg("ollama", base_url="https://remote.test"), False),
+                 (cfg("openai"), False), (cfg("anthropic"), False), (cfg("gemini"), False)]
+        for config, local in cases:
+            with self.subTest(provider=config.provider, local=local):
+                with self.assertRaises(ProviderError) as caught:
+                    ProviderTransport(config, opener=Opener(error=OSError(KEY)))(PAYLOAD)
+                self.assertEqual("local language-model server" in str(caught.exception), local)
+                self.assertNotIn("CT2", str(caught.exception))
+                self.assertNotIn("remote.test", str(caught.exception))
 
     def test_connection_errors_are_sanitized(self):
         for error in (URLError(KEY), TimeoutError(KEY), OSError(KEY)):

@@ -10,7 +10,7 @@ import unittest
 from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from conversation import ConversationError, ConversationModel, extract_protein, refinement_authorized
+from conversation import ConversationError, ConversationModel, _compact_state, extract_protein, refinement_authorized
 from images import IMAGE_ONLY_PROMPT
 
 
@@ -45,6 +45,29 @@ class ProteinExtractionTest(unittest.TestCase):
 
 
 class ConversationTest(unittest.TestCase):
+    def test_explicit_retry_requires_a_failed_refinement_and_preserves_intent_guards(self):
+        state = {**STATE, "pending_refinement": False, "last_operation": {"operation": "refine", "status": "failed"}}
+        for text in ("Please retry", "Try again", "Can you retry the refinement?"):
+            self.assertTrue(refinement_authorized(text, state), text)
+        for text in ("Hello", "How does retry work?", "Do not retry", "Retry the connection", "Yes"):
+            self.assertFalse(refinement_authorized(text, state), text)
+        self.assertFalse(refinement_authorized("Try again", {**state, "last_operation": {"operation": "chat", "status": "failed"}}))
+        model = ConversationModel(transport=lambda payload, timeout: answer("refine"))
+        result = model.respond([{"role": "user", "text": "Please retry"}], state)
+        self.assertEqual(result["action"], "refine")
+
+    def test_grounding_fields_are_bounded_and_do_not_forward_unknown_secrets(self):
+        compact = _compact_state({**STATE, "model_connection": {"provider": "gemini", "model": "x" * 400,
+            "configured": True, "api_key": "DO-NOT-FORWARD"}, "last_operation": {"operation": "refine",
+            "status": "failed", "error_component": "model_provider", "error": "x" * 2000, "secret": "DO-NOT-FORWARD"},
+            "ct2_status": {"files_available": True, "loaded": False, "api_key": "DO-NOT-FORWARD"},
+            "repair_scope": {"method": "local_insert_heuristics", "vendor_coordinates_mapped": False}})
+        self.assertEqual(len(compact["model_connection"]["model"]), 200)
+        self.assertEqual(len(compact["last_operation"]["error"]), 1000)
+        self.assertFalse(compact["ct2_status"]["loaded"])
+        self.assertFalse(compact["repair_scope"]["vendor_coordinates_mapped"])
+        self.assertNotIn("DO-NOT-FORWARD", json.dumps(compact))
+
     def image(self, data=b"\x89PNG\r\n\x1a\nTEST-IMAGE"):
         return {"name": "warning.png", "mime_type": "image/png", "data_base64": base64.b64encode(data).decode("ascii")}
 
