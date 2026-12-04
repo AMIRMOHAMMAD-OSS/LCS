@@ -1,0 +1,25 @@
+name: Import verified CodonTransformer logo
+on:
+  push:
+    branches: [codon-robot-logo-import]
+permissions:
+  contents: read
+jobs:
+  fetch-logo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Fetch and verify the public project logo
+        shell: python
+        run: |
+          import base64, hashlib, struct, urllib.request
+          url = "https://raw.githubusercontent.com/Adibvafa/CodonTransformer/062581a6898ac7104d7714e7bd7235418d60e69c/static/images/logo.png"
+          with urllib.request.urlopen(url, timeout=30) as response:
+              data = response.read(300000)
+          assert len(data) == 215865
+          assert hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest() == "ff302c20eea1e90270808624c4fd66ca96fd8a12"
+          assert data[:8] == b"\x89PNG\r\n\x1a\n"
+          print("LOGO_DIMENSIONS", struct.unpack(">II", data[16:24]))
+          encoded = base64.b64encode(data).decode()
+          for index in range(0, len(encoded), 4096):
+              print("CODONLOGO%04d:%s" % (index // 4096, encoded[index:index+4096]))
