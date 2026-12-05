@@ -16,6 +16,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from images import IMAGE_ONLY_PROMPT, attachment_metadata, normalize_attachments
+from engine import K12_ALIASES
 
 
 AMINO_ACIDS = frozenset("ACDEFGHIKLMNPQRSTVWY")
@@ -46,6 +47,10 @@ If there is no submitted protein or selected/requested host, ask for it conversa
 Use host_query only for a host explicitly requested in this message; otherwise leave it empty.
 Copy the user's actual host phrase into host_query, rather than inventing a canonical organism.
 Leave protein empty: the application independently extracts the exact submitted sequence.
+CURRENT_STATE.protein_matches_current_design compares complete amino-acid sequences.
+False means the submitted protein has no matching current design even if part of it looks
+familiar. A new submission remains available on later turns. Use its own length and do
+not attribute the previous design or its checks to it.
 Never invent a protein, add an initiating methionine, change amino acids, or write designed DNA.
 Choose refine only for an explicit edit request, or a clear yes to a pending refinement offer.
 A question about how refinement works or a refusal is chat, never permission to change DNA.
@@ -202,7 +207,64 @@ def _generation_authorized(text, state, extracted):
     if extracted:
         return True
     return bool((state.get("protein") or state.get("stored_protein")) and re.search(
-        r"\b(?:optimi[sz]e|generate|design|create|convert|back.?translate|use ct2|run ct2)\b", value))
+        r"\b(?:optimi[sz]e|optimi[sz]ation|generate|design|create|convert|back.?translate|use ct2|run ct2)\b", value))
+
+
+def _protein_match(design, submission):
+    previous = (design or {}).get("protein")
+    return previous == submission if previous and submission else None
+
+
+def _only_protein(text, protein):
+    lines = [s.strip() for s in text.splitlines() if s.strip()
+             and not re.fullmatch(r"```(?:fasta|protein|text)?", s.strip(), re.I)]
+    if lines and lines[0].startswith(">"):
+        lines = lines[1:]
+    return "".join("".join(lines).split()).upper().removesuffix("*") == protein
+
+
+def _asked_for_design_input(history, state):
+    if state.get("awaiting_protein"):
+        return True
+    if len(history) < 3 or [item["role"] for item in history[-3:]] != ["user", "assistant", "user"]:
+        return False
+    invitation = _plain(history[-2]["content"])
+    return (bool(re.search(r"\b(?:paste|send|provide|share)\b[^.!?]{0,70}\b(?:protein|sequence|fasta)\b",
+                           invitation))
+            and _generation_authorized(history[-3]["content"], state, None))
+
+
+# Only a standalone, affirmative host phrase. Leave strain-qualified or
+# ambiguous requests to the ordinary host resolver and clarification path.
+_ECOLI_REQUEST = re.compile(
+    r"\b(?:for|in|using)\s+((?:e\.?\s*|escherichia\s+)coli)"
+    r"(?=\s*(?:$|[,.!?;:]|for\s+this\b|please\b))", re.I)
+
+
+def _requested_ecoli(text, protein):
+    # Headers name or describe samples; they are not user instructions.
+    text = re.split(r"(?m)^\s*>", text, maxsplit=1)[0].strip()
+    if protein and text.upper().endswith(protein):
+        text = text[:-len(protein)].strip()
+    match = _ECOLI_REQUEST.search(text)
+    if (match and not _negative(_plain(text))
+            and re.fullmatch(r"(?:\s+for this \w+)?(?:\s+please)?[\s.!?,;:]*",
+                             text[match.end():], re.I)):
+        return match.group(1)
+    return ""
+
+
+def _explicit_design_request(text, host_phrase):
+    """Only override a chat decision for a complete, direct design request."""
+    value = _plain(text).rstrip(".!? ")
+    value = re.sub(r" for this (?:protein|sequence|sequnce)$", "", value)
+    if host_phrase:
+        value = re.sub(r" (?:for|in|using) " + re.escape(_plain(host_phrase)) + r"$", "", value)
+    return bool(re.fullmatch(
+        r"(?:(?:this (?:one |sequence )?is (?:\w+ )?different[.,]? (?:that |and |so )?)?"
+        r"i (?:need|want|would like) (?:codon )?optimi[sz]ation|"
+        r"(?:(?:can you|could you) )?(?:please )?(?:optimi[sz]e (?:it|this(?: protein| sequence)?|(?:my|the) (?:protein|sequence))"
+        r"|(?:generate|design) (?:the )?(?:coding )?dna(?: for (?:it|this protein|this sequence))?))", value))
 
 
 def _feedback_authorized(text, state):
@@ -244,6 +306,7 @@ def _compact_state(state):
         result["design"]["local_audit"] = {
             "local_pass": audit.get("local_pass"), "metrics": audit.get("metrics", {}),
             "issues": audit.get("issues", [])[:8], "targets": audit.get("targets", {})}
+        result["protein_matches_current_design"] = _protein_match(design, state.get("protein") or state.get("stored_protein"))
     else:
         result["design"] = None
     for section, fields in (
@@ -361,24 +424,42 @@ class ConversationModel:
             if not supplied or claimed != supplied:
                 raise ConversationIntentError("The model changed or invented the submitted protein, so no tool was run.")
         result = {key: value[key].strip() for key in SCHEMA["required"]}
+        selected = state.get("host") or state.get("preferred_host") or ""
+        if isinstance(selected, dict):
+            selected = selected.get("name", "")
+        explicit_ecoli = _requested_ecoli(latest, extracted)
         if result["host_query"]:
             key = lambda text: re.sub(r"[^a-z0-9]", "", str(text).lower())
-            selected = state.get("host") or state.get("preferred_host") or ""
-            if isinstance(selected, dict):
-                selected = selected.get("name", "")
             requested_key = key(result["host_query"])
-            if len(requested_key) < 3 or (requested_key not in key(latest) and requested_key != key(selected)):
+            message_prose = re.split(r"(?m)^\s*>", latest, maxsplit=1)[0]
+            words = re.findall(r"[a-z0-9]+", result["host_query"].lower())
+            mentioned = re.search(r"(?<!\w)" + r"[\W_]+".join(words) + r"(?!\w)", message_prose, re.I)
+            same_default = requested_key in K12_ALIASES and (explicit_ecoli or key(selected) in K12_ALIASES)
+            if len(requested_key) < 3 or not (mentioned or requested_key == key(selected) or same_default):
                 raise ConversationIntentError("The model requested a host that was not in your message or selected host, so no tool was run.")
         if extracted:
             result["protein"] = extracted
+        differs = _protein_match(state.get("design"), supplied) is False
+        grounded_host = explicit_ecoli or result["host_query"]
+        if (differs and (grounded_host or selected) and _explicit_design_request(latest, grounded_host)
+                and state.get("ct2_available") is not False):
+            result.update(action="generate", reply="I'll use your submitted protein for a new design.")
         if result["action"] == "generate":
             if not supplied:
                 raise ConversationError("No exact protein has been supplied. Ask for it using action=chat.")
             if not _generation_authorized(latest, state, extracted):
                 raise ConversationIntentError("This message did not authorize DNA generation, so no tool was run.")
+            if explicit_ecoli:
+                # A species-only request is compatible with an already chosen
+                # strain of that species; retain that more specific selection.
+                result["host_query"] = selected if re.match(r"^Escherichia coli\b", selected, re.I) else explicit_ecoli
             if not (result["host_query"] or state.get("host") or state.get("preferred_host")):
                 raise ConversationError("No expression host has been selected. Ask for it using action=chat.")
             result["protein"] = supplied
+        if (result["action"] in ("refine", "review", "attach_feedback") and differs
+                and not re.search(r"\b(?:existing|current|previous|earlier) (?:DNA|design)\b", latest, re.I)):
+            return {"action": "chat", "reply": "The current DNA belongs to a different protein. Do you want to work on that existing design or generate a new design for your latest submission?",
+                    "protein": extracted or "", "host_query": ""}
         if result["action"] == "refine" and not refinement_authorized(latest, state):
             raise ConversationIntentError("This message did not authorize refinement, so the DNA was not changed.")
         if result["action"] in ("review", "attach_feedback") and not state.get("design"):
@@ -412,6 +493,17 @@ class ConversationModel:
         context["current_message_contains_protein"] = bool(extracted)
         if extracted:
             context["submitted_protein"] = extracted
+            match = _protein_match(state.get("design"), extracted)
+            context["protein_matches_current_design"] = match
+            if (match is not None and not images and _only_protein(latest, extracted)
+                    and not _asked_for_design_input(history, state)):
+                if match:
+                    reply = f"This {len(extracted)}-amino-acid sequence exactly matches the protein in the current design. What would you like to do with it?"
+                else:
+                    previous_length = len(state["design"]["protein"])
+                    reply = (f"I received a {len(extracted)}-amino-acid protein. Its sequence differs from the "
+                             f"{previous_length}-amino-acid protein in the current design. To start a new design, tell me to optimize this protein and name your expression host.")
+                return {"action": "chat", "reply": reply, "protein": extracted, "host_query": ""}
         current_system = SYSTEM + "\nCURRENT_STATE=" + _json(context) + "\nOUTPUT_SCHEMA=" + _json(SCHEMA)
         history = history[-10:]
         for item in history[:-1]:

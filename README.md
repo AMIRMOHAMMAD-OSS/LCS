@@ -4,13 +4,13 @@
 
 <img src="studio/web/codontransformer-logo.png" alt="CodonTransformer logo" width="88">
 
-A local conversation workspace for protein-to-DNA design. Connect your own OpenAI, Gemini, Anthropic, OpenAI-compatible API, or Ollama model.
+A local conversation workspace for protein-to-DNA design. Use a model running on your computer, or connect a hosted model with your provider's API key.
 
 CodonTransformer Robot is the application name; CT2 is its DNA inference model. Downloads and installation folders keep the existing `ct2-studio` filenames for compatibility.
 
-**[Download CodonTransformer Robot v0.2.6](https://github.com/AMIRMOHAMMAD-OSS/LCS/releases/download/studio-v0.2.6/ct2-studio-v0.2.6.zip)** | **[Setup instructions](studio/README.md)** | **[Source](studio/)**
+**[Download CodonTransformer Robot v0.2.7](https://github.com/AMIRMOHAMMAD-OSS/LCS/releases/download/studio-v0.2.7/ct2-studio-v0.2.7.zip)** | **[Setup instructions](studio/README.md)** | **[Source](studio/)**
 
-Version 0.2.6 automatically retries a provider request when it returns HTTP 503 (service unavailable). A temporary interruption can now clear within the same chat or operation. The app keeps prior progress and shows an error if the provider remains unavailable.
+Version 0.2.7 adds connection presets for LM Studio, Mistral, DeepSeek, Kimi, and Qwen. For a downloaded model, select the server running it on your computer. Local Ollama and the default LM Studio server both work with the API key field empty. [Local model setup](studio/README.md#use-a-model-on-your-computer)
 
 Gemini suggests `gemini-3.5-flash-lite`; use **Model & setup > Test & connect** to verify access with your own API key. Model IDs remain editable, and provider service availability is outside the app's control.
 

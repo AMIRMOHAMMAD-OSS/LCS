@@ -48,9 +48,23 @@ _CATALOG = (
     {"id": "anthropic", "label": "Anthropic Claude", "base_url": "https://api.anthropic.com/v1",
      "requires_key": True, "key_url": "https://console.anthropic.com/settings/keys",
      "default_model": "", "structured_output": "json_schema"},
-    {"id": "compatible", "label": "OpenAI-compatible API", "base_url": "",
+    {"id": "mistral", "label": "Mistral", "base_url": "https://api.mistral.ai/openai/v1",
+     "requires_key": True, "key_url": "https://console.mistral.ai/api-keys",
+     "default_model": "mistral-small-latest", "structured_output": "json_object"},
+    {"id": "deepseek", "label": "DeepSeek", "base_url": "https://api.deepseek.com",
+     "requires_key": True, "key_url": "https://platform.deepseek.com/api_keys",
+     "default_model": "deepseek-flash", "structured_output": "json_object"},
+    {"id": "kimi", "label": "Kimi (Moonshot AI)", "base_url": "https://api.moonshot.ai/v1",
+     "requires_key": True, "key_url": "https://platform.kimi.ai/console/api-keys",
+     "default_model": "kimi-k3.1-pro", "structured_output": "json_object"},
+    {"id": "qwen", "label": "Qwen (Alibaba Cloud Singapore)", "base_url": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+     "requires_key": True, "key_url": "https://www.alibabacloud.com/help/en/model-studio/get-api-key",
+     "default_model": "qwen3-vl-plus", "structured_output": "json_object"},
+    {"id": "lmstudio", "label": "Local LM Studio (Bionic)", "base_url": "http://127.0.0.1:1234/v1", "editable_base_url": True,
+     "requires_key": False, "key_url": "", "default_model": "", "structured_output": "json_schema"},
+    {"id": "compatible", "label": "OpenAI-compatible API", "base_url": "", "editable_base_url": True,
      "requires_key": False, "key_url": "", "default_model": "", "structured_output": "json_object"},
-    {"id": "ollama", "label": "Local Ollama", "base_url": "http://127.0.0.1:11434",
+    {"id": "ollama", "label": "Local Ollama", "base_url": "http://127.0.0.1:11434", "editable_base_url": True,
      "requires_key": False, "key_url": "https://ollama.com/", "default_model": "", "structured_output": "json_schema"},
 )
 _PROVIDERS = {item["id"]: item for item in _CATALOG}
@@ -101,13 +115,26 @@ class ProviderConfig:
     api_key: str = field(default="", repr=False, compare=False)
     max_output_tokens: int = 4096
 
+    @staticmethod
+    def resolve_base_url(provider, requested_url):
+        if not isinstance(provider, str) or provider not in _PROVIDERS:
+            raise ValueError("Choose a supported model provider.")
+        meta = _PROVIDERS[provider]
+        if requested_url is None:
+            requested_url = ""
+        if not isinstance(requested_url, str):
+            raise ValueError("The API base URL must be text.")
+        base = _base_url(requested_url or meta["base_url"])
+        if not meta.get("editable_base_url") and base != meta["base_url"]:
+            raise ValueError("This provider uses its official API address. Choose OpenAI-compatible API for a custom address.")
+        return base
+
     @classmethod
     def from_payload(cls, payload):
         if not isinstance(payload, dict):
             raise ValueError("Send a model connection object.")
         provider = payload.get("provider", "openai")
-        if not isinstance(provider, str) or provider not in _PROVIDERS:
-            raise ValueError("Choose a supported model provider.")
+        base = cls.resolve_base_url(provider, payload.get("base_url"))
         meta = _PROVIDERS[provider]
         model = payload.get("model", "")
         if not isinstance(model, str) or not model.strip() or len(model) > 200 or any(ord(c) < 32 for c in model):
@@ -119,14 +146,6 @@ class ProviderConfig:
         key = key.strip()
         if meta["requires_key"] and not key:
             raise ValueError("Enter your API key for this provider.")
-        requested_url = payload.get("base_url", "")
-        if requested_url is None:
-            requested_url = ""
-        if not isinstance(requested_url, str):
-            raise ValueError("The API base URL must be text.")
-        base = _base_url(requested_url or meta["base_url"])
-        if provider not in {"compatible", "ollama"} and base != meta["base_url"]:
-            raise ValueError("This provider uses its official API address. Choose OpenAI-compatible API for a custom address.")
         mode = payload.get("structured_output", meta["structured_output"])
         if not isinstance(mode, str) or mode not in _MODES:
             raise ValueError("Choose JSON schema, JSON object or prompted JSON mode.")
@@ -307,13 +326,35 @@ def _network_error(config, category, attempts=1):
     message = _provider_name(config) + " connection failed: " + summaries[category]
     if attempts > 1:
         message += " The same request failed again" + _retry_suffix(attempts) + "."
-    if config.provider in {"ollama", "compatible"} and _local_provider(config):
+    if _local_provider(config):
         message += " Check that your local language-model server is running and that its API address is correct."
     elif category == "tls_certificate":
         message += " Check this computer's certificate trust and the provider connection."
     else:
         message += " Check your internet connection and the provider's service status."
     return ProviderError(message, category=category, provider=config.provider)
+
+
+def _kimi_user_turn(turns):
+    """Use visible Robot history as context for a fresh Kimi request.
+
+    Robot's assistant messages are its own rendered replies. They cannot be
+    replayed as native Kimi assistant messages, which need the original metadata.
+    """
+    if len(turns) <= 1:
+        return turns
+    parts = []
+    for index, turn in enumerate(turns):
+        label = "Current request" if index == len(turns) - 1 else "Earlier " + turn["role"] + " message"
+        content = turn["content"]
+        if isinstance(content, str):
+            parts.append({"type": "text", "text": label + ":\n" + content})
+        else:
+            parts.append({"type": "text", "text": label + ":"})
+            parts.extend(content)
+    if all(part["type"] == "text" for part in parts):
+        return [{"role": "user", "content": "\n\n".join(part["text"] for part in parts)}]
+    return [{"role": "user", "content": parts}]
 
 
 class ProviderTransport:
@@ -396,8 +437,19 @@ class ProviderTransport:
                 body["tool_choice"] = {"type": "tool", "name": "ct2_response"}
             headers.update({"x-api-key": cfg.api_key, "anthropic-version": "2023-06-01"})
             return cfg.base_url + "/messages", body, headers
+        if cfg.provider in {"mistral", "deepseek", "qwen", "lmstudio", "kimi"}:
+            # Some chat templates accept a single leading system message.
+            system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+            turns = [m for m in messages if m["role"] != "system"]
+            if cfg.provider == "kimi":
+                turns = _kimi_user_turn(turns)
+            messages = ([{"role": "system", "content": system}] if system else []) + turns
         body = {"model": cfg.model, "messages": messages, "stream": False}
-        body["max_completion_tokens" if cfg.provider == "openai" else "max_tokens"] = cfg.max_output_tokens
+        if cfg.provider == "kimi" and cfg.model in {"kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"}:
+            body["reasoning_effort"] = "low"
+        if cfg.provider == "deepseek" and payload.get("think") is False:
+            body["thinking"] = {"type": "disabled"}
+        body["max_completion_tokens" if cfg.provider in {"openai", "kimi"} else "max_tokens"] = cfg.max_output_tokens
         if cfg.provider == "openai":
             body["store"] = False
         if cfg.structured_output == "json_schema" and schema:

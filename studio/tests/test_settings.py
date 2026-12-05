@@ -101,6 +101,15 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(self.service.settings(self.a)["connection"]["model"], "tested")
         self.assertFalse(self.service.configuring)
 
+    def test_lmstudio_token_follows_only_the_same_server(self):
+        payload = {"provider": "lmstudio", "model": "local-test"}
+        custom = "http://127.0.0.1:7111/v1"
+        self.service.configure(self.a, {**payload, "base_url": custom, "api_key": "local-test-token"})
+        self.service.configure(self.a, {**payload, "base_url": custom + "/"})
+        self.assertEqual(self.service.connections[self.a]["config"].api_key, "local-test-token")
+        self.service.configure(self.a, payload)
+        self.assertEqual(self.service.connections[self.a]["config"].api_key, "")
+
     def test_clear_connection_blocks_new_chat_and_keeps_other_session(self):
         self.connect(self.a)
         self.connect(self.b)

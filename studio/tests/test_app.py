@@ -113,6 +113,24 @@ class AppTests(unittest.TestCase):
         result = self.wait_done()
         self.assertEqual(result["design"]["host"]["name"], "Saccharomyces cerevisiae")
 
+    def test_report_followup_does_not_silently_run_local_refinement(self):
+        self.service.submit(self.sid, {"text": ">test\nM" + "A" * 35})
+        current = self.wait_done()["design"]
+        image = {"name": "report.png", "mime_type": "image/png",
+                 "data_base64": base64.b64encode(b"\x89PNG\r\n\x1a\ntest image").decode("ascii")}
+        self.service.submit(self.sid, {"attachments": [image], "text": "Describe this screenshot."})
+        self.wait_done()
+        self.service.submit(self.sid, {"text": "yes please"})
+        result = self.wait_done()
+        self.assertIn("local review", result["messages"][-1]["text"])
+        self.assertEqual(self.engine.refinement_count, 0)
+        self.assertEqual(result["design"]["id"], current["id"])
+        self.service.submit(self.sid, {"design_id": current["id"]}, action="refine")
+        refined = self.wait_done()
+        self.assertEqual(self.engine.refinement_count, 1)
+        self.assertFalse(self.service._state_for_model(self.service.sessions[self.sid])["repair_scope"]["screenshot_context_present"])
+        self.assertNotEqual(refined["design"]["id"], current["id"])
+
     def test_stale_design_button_is_rejected(self):
         with self.assertRaises(ValueError):
             self.service.submit(self.sid, {"design_id": "0" * 32}, action="refine")

@@ -8,9 +8,9 @@ The application is named **CodonTransformer Robot**; **CT2** remains the DNA inf
 
 The official project logo is included unchanged. See [logo source and attribution](THIRD_PARTY_NOTICES.md).
 
-**Version 0.2.6 is a software preview.** Chat works with your own API connection and supports screenshots with an image-capable model. The matching inference code, tokenizer, and species map are included. DNA generation and refinement require the separately supplied, verified CT2 checkpoint. This download does not contain that checkpoint, and it does not substitute a simulated generator when it is missing.
+**Version 0.2.7 is a software preview.** Chat works with your own API connection and supports screenshots with an image-capable model. The matching inference code, tokenizer, and species map are included. DNA generation and refinement require the separately supplied, verified CT2 checkpoint. This download does not contain that checkpoint, and it does not substitute a simulated generator when it is missing.
 
-[Download CodonTransformer Robot ZIP](https://github.com/AMIRMOHAMMAD-OSS/LCS/releases/download/studio-v0.2.6/ct2-studio-v0.2.6.zip) · [Source code](https://github.com/AMIRMOHAMMAD-OSS/LCS/tree/main/studio)
+[Download CodonTransformer Robot ZIP](https://github.com/AMIRMOHAMMAD-OSS/LCS/releases/download/studio-v0.2.7/ct2-studio-v0.2.7.zip) · [Source code](https://github.com/AMIRMOHAMMAD-OSS/LCS/tree/main/studio)
 
 ## Start the application
 
@@ -39,8 +39,8 @@ No additional Python packages are needed for the interface and API chat. Launchi
 ## Connect your model
 
 1. Open **Model & setup**.
-2. Select your provider and enter a model ID available to your account.
-3. Enter the provider's API key, or the address of your local model server.
+2. Select the service that runs the model. Enter the exact model ID shown by that service.
+3. For a hosted service, enter its API key. For a local server, check its address and enter a token only if the server requires one.
 4. Choose **Test & connect** to make a small model request, then start chatting. Connection tests and chat requests may use your provider's API credits.
 
 | Provider | What to supply |
@@ -48,8 +48,28 @@ No additional Python packages are needed for the interface and API chat. Launchi
 | OpenAI | An OpenAI API key and a compatible model ID |
 | Gemini | A Gemini API key; start with `gemini-3.5-flash-lite` if available to your account |
 | Anthropic | An Anthropic API key and a Claude model ID |
+| Mistral | A Mistral API key and a model enabled for your account |
+| DeepSeek | A DeepSeek API key and a model enabled for your account |
+| Kimi | A Moonshot AI API key and a Kimi model enabled for your account |
+| Qwen | An Alibaba Cloud Model Studio API key and a model available in the key's region |
 | OpenAI-compatible API | The service's API base URL, key if required, and model ID |
-| Ollama | Your running Ollama server's base URL and an installed model name |
+| Local Ollama | Your running Ollama server's address and a downloaded model tag |
+| LM Studio | Your LM Studio server's address and a model ID it exposes |
+
+### Use a model on your computer
+
+**Ollama.** Open Ollama. Run `ollama list` in Terminal and copy the full name of the downloaded model you want, including its tag. In **Model & setup**, choose **Local Ollama**, keep `http://127.0.0.1:11434`, paste the name into **Model ID**, leave **API key** empty, and select **Test & connect**. For screenshots, choose a model that accepts image input. [Ollama local authentication](https://docs.ollama.com/api/authentication) · [Ollama vision support](https://docs.ollama.com/capabilities/vision)
+
+**LM Studio and Bionic.** Open Bionic and choose a downloaded local chat model. With the current LM Studio CLI, run the following in Terminal. When Bionic is the only LM Studio app running, the CLI starts its API server. If LM Studio or llmster is already running, the CLI prefers that backend. [CLI app selection](https://github.com/lmstudio-ai/lms#local-app-selection)
+
+```bash
+lms server start --port 1234
+curl -sS http://127.0.0.1:1234/v1/models
+```
+
+Copy the model's `id` from the response. In Robot, choose the LM Studio provider, use `http://127.0.0.1:1234/v1`, enter the model ID, and leave the key empty with default authentication settings. Select **Test & connect**. If you enabled server authentication, find the loaded model ID with `lms ps` and enter your existing server token in Robot. In the LM Studio desktop app, **Developer → Start server** also starts the API. [Bionic overview](https://lmstudio.ai/docs/bionic) · [LM Studio server](https://lmstudio.ai/docs/developer/core/server) · [Local API tokens](https://lmstudio.ai/docs/developer/core/authentication)
+
+For example, a Qwen model downloaded in Ollama uses the **Local Ollama** connection and its installed tag. The **Qwen** hosted preset uses an Alibaba Cloud account. For any hosted service with a different regional or workspace-specific URL, use the **OpenAI-compatible API** option with the address and key issued for that endpoint.
 
 **A ChatGPT subscription and OpenAI API access have separate billing.** This app uses an API key; signing into ChatGPT does not connect it. Create or manage keys through [OpenAI](https://platform.openai.com/api-keys), [Google AI Studio](https://aistudio.google.com/apikey), or [Anthropic Console](https://console.anthropic.com/).
 
@@ -75,9 +95,9 @@ A recognized connection drop can trigger one retry. Each request gets at most th
 
 Use **Image** beside the message box to attach a screenshot, or focus the message box and paste a copied image with **Ctrl+V** (**Cmd+V** on macOS). Add a question such as "Explain these Twist warnings," review the attachments, then send. Each message accepts up to **3 PNG, JPEG, or WebP images**, at most **5 MiB per image** and **10 MiB combined**.
 
-Your selected model and endpoint must support images. CodonTransformer Robot formats image requests for OpenAI, Gemini, Anthropic, OpenAI-compatible APIs, and Ollama; support still depends on the actual model and account. A successful text connection test does not establish image support. Images go to the provider you selected and follow its API billing and data handling.
+Your selected model and endpoint must support images. **Test & connect** sends a text request. To check vision separately, attach a simple image with a clearly visible word or number and ask the model to read it. Images go to the selected server. A hosted provider's API billing and data handling apply when you use its endpoint.
 
-For Twist screenshots, the assistant can explain visible warnings and discuss possible next steps. Screenshot coordinates are not automatically mapped to your coding insert. Before proposing a Twist-specific repair or claiming that an issue is resolved, the assistant needs the exact warning text and a confirmed mapping between the submitted construct and the insert, including any offset. Blurred coordinates need transcription or a clearer image. Uploading an image alone does not change DNA, contact the Twist assessment API, or establish vendor approval.
+For Twist screenshots, the assistant can describe the visible warnings. A number on a report can refer to a position in the full construct, while Robot numbers the coding insert from its first base. Even a correctly transcribed number can therefore point to a different location. Robot needs a confirmed reference before it can relate the two. If the screenshot omits that information, switching vision models cannot supply it.
 
 The server handles raw images only for the current request. The browser keeps up to 40 MiB of sent image data in memory for resending and removes the oldest images as needed. Starting a new conversation, disconnecting, reloading or leaving the page, or changing sessions clears that cache. Raw images are not written to disk logs, reports, or persistent browser storage. Filenames, attachment metadata, and the assistant's written interpretation may be saved in conversation history. Follow-up messages can refer to the written interpretation. To inspect an image again, resend its original message while the image remains cached, or attach it to a new message.
 
@@ -181,7 +201,7 @@ You may set `CT2_STUDIO_ROOT` to remember the model folder. Its default is `~/ct
 
 ### Install a model bundle
 
-The checkpoint release is separate from application release `studio-v0.2.6`. Download the checkpoint and use `install-checkpoint` above. [GitHub requires each release asset to be under 2 GiB](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas); this checkpoint fits as one separate asset. When installing from a different location, allow space for both the downloaded file and its installed copy. Downloading directly to `<model root>/checkpoints/update_000273192.ckpt` and passing that same path to `install-checkpoint` verifies it without making a second copy. The installer hashes and copies files in bounded chunks. A complete model ZIP can alternatively be installed with:
+The checkpoint release is separate from application release `studio-v0.2.7`. Download the checkpoint and use `install-checkpoint` above. [GitHub requires each release asset to be under 2 GiB](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas); this checkpoint fits as one separate asset. When installing from a different location, allow space for both the downloaded file and its installed copy. Downloading directly to `<model root>/checkpoints/update_000273192.ckpt` and passing that same path to `install-checkpoint` verifies it without making a second copy. The installer hashes and copies files in bounded chunks. A complete model ZIP can alternatively be installed with:
 
 ```bash
 python model_assets.py install --archive ct2-model.zip --root /path/to/ct2-robot
@@ -200,7 +220,7 @@ The export uses the selected supported checkpoint available in that model folder
 ## Upgrade an existing installation
 
 1. Press Ctrl+C in the terminal that launched CodonTransformer Robot and wait for the shell prompt. Closing the browser leaves the Python server running.
-2. Download the v0.2.6 ZIP and extract its `ct2-studio` contents over your existing application folder, replacing the application files. Keep the existing `.venv` directory, model folder, and saved reports. The ZIP does not contain a replacement environment or checkpoint.
+2. Download the v0.2.7 ZIP and extract its `ct2-studio` contents over your existing application folder, replacing the application files. Keep the existing `.venv` directory, model folder, and saved reports. The ZIP does not contain a replacement environment or checkpoint.
 3. Run `check_setup.py` with the Python executable from that environment and the same model root used previously. On Windows:
 
    ```powershell
@@ -222,8 +242,8 @@ For a Windows installation under `$env:USERPROFILE\CT2-Studio`, the PowerShell b
     if ([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port -contains 11436) {
         throw 'Port 11436 is still in use. Stop the previous Robot in its terminal, then run this block again.'
     }
-    $file = 'ct2-studio-v0.2.6.zip'
-    $url = "https://github.com/AMIRMOHAMMAD-OSS/LCS/releases/download/studio-v0.2.6/$file"
+    $file = 'ct2-studio-v0.2.7.zip'
+    $url = "https://github.com/AMIRMOHAMMAD-OSS/LCS/releases/download/studio-v0.2.7/$file"
     $zip = Join-Path $env:TEMP $file
     Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
     Invoke-WebRequest -UseBasicParsing -Uri "${url}.sha256" -OutFile "${zip}.sha256"
@@ -234,7 +254,7 @@ For a Windows installation under `$env:USERPROFILE\CT2-Studio`, the PowerShell b
 }
 ```
 
-The startup line prints the running version. From a second PowerShell window you can also run `(Invoke-RestMethod 'http://127.0.0.1:11436/api/health').version`. For this release it should print `0.2.6`. Reload the browser after restarting the server.
+The startup line prints the running version. From a second PowerShell window you can also run `(Invoke-RestMethod 'http://127.0.0.1:11436/api/health').version`. For this release it should print `0.2.7`. Reload the browser after restarting the server.
 
 ## Try a design
 

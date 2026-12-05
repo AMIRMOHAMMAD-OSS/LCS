@@ -31,7 +31,7 @@ import ct2_core as core
 from images import IMAGE_ONLY_PROMPT, MAX_CHAT_BODY_BYTES, attachment_metadata, normalize_attachments
 from providers import ProviderConfig, ProviderError, ProviderTransport, provider_catalog, test_connection
 
-VERSION = "0.2.6"
+VERSION = "0.2.7"
 DEFAULT_HOST = {"name": "Escherichia coli str. K-12 substr. MG1655", "id": 7917}
 EGFP = "MVSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTTGKLPVPWPTLVTTLTYGVQCFSRYPDHMKQHDFFKSAMPEGYVQERTIFFKDDGNYKTRAEVKFEGDTLVNRIELKGIDFKEDGNILGHKLEYNYNSHNVYIMADKQKNGIKVNFKIRHNIEDGSVQLADHYQQNTPIGDGPVLLPDNHYLSTQSALSKDPNEKRDHMVLLEFVTAAGITLGMDELYK"
 ISSUE_NAMES = {"homopolymer": "long runs of one nucleotide", "direct_repeat": "repeated DNA segments",
@@ -41,6 +41,16 @@ ISSUE_NAMES = {"homopolymer": "long runs of one nucleotide", "direct_repeat": "r
 
 def now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def has_report_context(session):
+    design = session["design"]
+    if not design:
+        return False
+    design_id = design["id"]
+    return session["feedback_design_id"] == design_id or any(
+        message.get("reference_design_id") == design_id and message.get("attachments")
+        for message in session["messages"])
 
 
 def atomic_json(path, value):
@@ -112,11 +122,10 @@ class Service:
             # same provider and destination. Never carry it to another endpoint.
             if not values.get("api_key") and previous:
                 old = previous["config"]
-                same_provider = values.get("provider") == old.provider
-                same_endpoint = old.provider not in ("compatible", "ollama") or \
-                    str(values.get("base_url", "")).rstrip("/") == old.base_url.rstrip("/")
-                if same_provider and same_endpoint:
-                    values["api_key"] = old.api_key
+                if values.get("provider") == old.provider:
+                    destination = ProviderConfig.resolve_base_url(old.provider, values.get("base_url"))
+                    if destination == old.base_url:
+                        values["api_key"] = old.api_key
             config = ProviderConfig.from_payload(values)
             self.configuring.add(sid)
         try:
@@ -154,6 +163,8 @@ class Service:
             message["design_id"] = design_id
         if attachments:
             message["attachments"] = attachment_metadata(attachments)
+            if session["design"]:
+                message["reference_design_id"] = session["design"]["id"]
         session["messages"].append(message)
 
     def submit(self, sid, payload, action=None):
@@ -281,7 +292,7 @@ class Service:
         d = s["design"]
         ct2 = self.engine.health()["ct2"]
         return {"preferred_host": s["host"], "protein": s["protein"],
-                "design": None if not d else {"id": d["id"], "host": d["host"],
+                "design": None if not d else {"id": d["id"], "host": d["host"], "protein": d["protein"],
                  "protein_length_aa": d["protein_length_aa"], "length_nt": d["length_nt"],
                  "protein_preserved": d["protein_preserved"], "audit": d["audit"],
                  "operation": d["operation"], "changes_count": d.get("changes_count", 0),
@@ -294,8 +305,9 @@ class Service:
                     "loaded": ct2.get("loaded") is True, "runtime": "in_process",
                     "last_successful_generation": copy.deepcopy(s["last_successful_generation"])},
                 "repair_scope": {"method": "local_insert_heuristics", "vendor_coordinates_mapped": False,
-                    "screenshot_context_present": any(message.get("attachments") for message in s["messages"]),
-                    "manual_feedback_present": bool(s["feedback_text"])},
+                    "screenshot_context_present": bool(d and any(
+                        m.get("reference_design_id") == d["id"] and m.get("attachments") for m in s["messages"])),
+                    "manual_feedback_present": bool(d and s["feedback_design_id"] == d["id"])},
                 "pending_refinement": s["pending_refinement"],
                 "manual_feedback": {"text": s["feedback_text"][:4000],
                  "matches_current_design": bool(d and s["feedback_design_id"] == d["id"])},
@@ -384,6 +396,17 @@ class Service:
                 self._message(s, "assistant", self._design_reply(s["design"], review_only=True), s["design"]["id"])
             return
         if action == "refine":
+            vendor_named = re.search(r"\b(?:twist|vendor|synthesis report)\b", text, re.I)
+            local_requested = re.search(r"\blocal (?:checks?|review|refinement|heuristics?)\b", text, re.I)
+            if not forced_action and (vendor_named or (has_report_context(s) and not local_requested)):
+                reply = ("The vendor report and Robot’s local review use different checks. "
+                         "Robot can explain the report, but it cannot verify that its warnings have been resolved. "
+                         "I kept this design unchanged.")
+                if s["design"]["audit"]["issues"]:
+                    reply += " To work on the issues listed in the local review, select Refine this sequence on the current design."
+                with self.lock:
+                    self._message(s, "assistant", reply)
+                return
             if not ct2_ready:
                 raise ValueError("CT2 model files are not installed. Open Settings for CT2 setup before refining DNA.")
             source_protein = s["design"]["protein"]
@@ -406,6 +429,7 @@ class Service:
         if design.get("protein") != expected_protein or not design.get("protein_preserved"):
             raise ValueError("The returned design did not preserve your submitted protein.")
         with self.lock:
+            vendor_context = has_report_context(s)
             s["design"] = design
             s["designs"].append(design)
             s["last_operation"] = self._operation_state(s, design["operation"], design.get("status", "completed"),
@@ -416,7 +440,6 @@ class Service:
             if design.get("status") in ("failed", "interrupted"):
                 s["error"] = design.get("error") or "Refinement did not complete. The last validated DNA was retained."
             s["pending_refinement"] = not design["audit"]["local_pass"] and design.get("status") not in ("failed", "interrupted", "stalled", "round_limit")
-            vendor_context = bool(s["feedback_text"] or any(message.get("attachments") for message in s["messages"]))
             self._message(s, "assistant", self._design_reply(design, connection=self._connection_state(s),
                 unmapped_vendor_context=vendor_context), design["id"])
             transcript = copy.deepcopy(s["messages"])

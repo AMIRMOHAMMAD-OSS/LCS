@@ -2,7 +2,7 @@
 
 (() => {
   const $ = (id) => document.getElementById(id);
-  const CLIENT_VERSION = "0.2.6";
+  const CLIENT_VERSION = "0.2.7";
   const DEFAULT_HOST = {name: "Escherichia coli str. K-12 substr. MG1655", id: 7917};
   const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
   const MAX_IMAGES = 3, MAX_IMAGE_BYTES = 5 * 1024 * 1024, MAX_IMAGE_TOTAL = 10 * 1024 * 1024;
@@ -270,7 +270,7 @@
     const heading = el("div", `concern-heading${issues.length ? "" : " clear"}`);
     const concernTitle = el("strong");
     if (issues.length) concernTitle.append(el("span", "warning-glyph", "!"));
-    concernTitle.append(document.createTextNode(issues.length ? `${issues.length} potential synthesis concern${issues.length === 1 ? "" : "s"}` : "✓ No issues under these local checks"));
+    concernTitle.append(document.createTextNode(issues.length ? `${issues.length} potential synthesis concern${issues.length === 1 ? "" : "s"}` : "✓ Local checks passed"));
     heading.append(concernTitle, el("span", "local-badge", "LOCAL REVIEW"));
     concerns.append(heading);
     if (issues.length) {
@@ -291,7 +291,7 @@
         more.dataset.action = "more-issues"; more.dataset.designId = design.id;
         concerns.append(more);
       }
-    } else concerns.append(el("p", "clear-description", "No local target is exceeded in this insert. Vendor acceptance still needs to be checked."));
+    } else concerns.append(el("p", "clear-description", "Robot checked this insert against its local thresholds. Refer to the vendor’s report for its complexity rating."));
     concerns.append(el("p", "concern-description", "These local checks flag potential concerns in the coding insert. They do not establish Twist acceptance or assess vector context."));
     card.append(concerns);
 
@@ -735,8 +735,8 @@
   function updateProviderFields(reset = false) {
     const provider = $("provider-select").value;
     const metadata = providerMetadata();
-    const custom = provider === "compatible" || provider === "ollama";
-    const requiresKey = metadata.requires_key ?? provider !== "ollama";
+    const custom = Boolean(metadata.editable_base_url);
+    const requiresKey = metadata.requires_key ?? true;
     $("base-url-field").hidden = !custom;
     $("base-url-input").required = custom;
     $("key-optional").hidden = requiresKey;
@@ -744,20 +744,30 @@
       $("api-key-input").value = "";
       $("model-input").value = metadata.default_model || "";
       $("output-token-input").value = "4096";
-      $("base-url-input").value = metadata.base_url || (provider === "ollama" ? "http://127.0.0.1:11434" : "");
+      $("base-url-input").value = metadata.base_url || "";
       const mode = typeof metadata.structured_output === "string" ? metadata.structured_output : "json_schema";
       $("structured-output-select").value = ["json_schema", "json_object", "text"].includes(mode) ? mode : "json_schema";
     }
     const connection = ui.settings?.connection;
     const sameConnection = Boolean(connection?.configured && connection.provider === provider && (!custom || connection.base_url?.replace(/\/$/, "") === $("base-url-input").value.trim().replace(/\/$/, "")));
     $("api-key-input").required = requiresKey && !sameConnection;
-    $("api-key-input").placeholder = sameConnection ? "Key already held in memory · leave blank to keep" : requiresKey ? "Paste your API key" : "Optional for this connection";
+    $("api-key-input").placeholder = sameConnection && requiresKey ? "Leave blank to keep the current key" : requiresKey ? "Paste your API key" : "Optional for this connection";
     const keyLink = $("provider-key-link");
-    const fallbackLinks = {openai: "https://platform.openai.com/api-keys", gemini: "https://aistudio.google.com/apikey", anthropic: "https://console.anthropic.com/settings/keys"};
-    const url = metadata.key_url || fallbackLinks[provider];
-    keyLink.hidden = !url;
-    if (url && /^https:\/\//.test(url)) keyLink.href = url;
-    $("model-input").placeholder = provider === "ollama" ? "Exact name of your installed Ollama model" : "Exact model ID from your provider";
+    const url = metadata.key_url;
+    keyLink.hidden = !requiresKey || !url || !/^https:\/\//.test(url);
+    if (!keyLink.hidden) keyLink.href = url;
+    const modelHints = {
+      lmstudio: "Start the local server with lms server start --port 1234. Use the exact model ID listed by the server at /v1/models.",
+      ollama: "Run ollama list in Terminal and copy the installed model’s full name, including its tag.",
+      qwen: "Use a model and key from your Singapore workspace. For another region, choose OpenAI-compatible API and enter that workspace’s base URL.",
+    };
+    const keyHints = {
+      lmstudio: "Leave this blank for the default local server. If you enabled authentication in LM Studio, enter its API token here.",
+      ollama: "Leave this blank for models running directly in Ollama on this computer.",
+    };
+    $("model-hint").textContent = modelHints[provider] || "Use the exact API model ID from your provider.";
+    $("key-hint").textContent = keyHints[provider] || "The app holds the key in memory for this browser session.";
+    $("model-input").placeholder = "Enter the exact model ID";
     $("structured-output-select").disabled = ui.settingsBusy || provider === "ollama";
     if (provider === "ollama") $("structured-output-select").value = "json_schema";
   }
@@ -936,7 +946,10 @@
   $("setup-notice-button").addEventListener("click", openSettings);
   $("health-open-settings").addEventListener("click", openSettings);
   $("provider-select").addEventListener("change", () => { updateProviderFields(true); settingsStatus(""); });
-  $("base-url-input").addEventListener("input", () => updateProviderFields());
+  $("base-url-input").addEventListener("input", () => {
+    $("api-key-input").value = "";
+    updateProviderFields();
+  });
   $("settings-form").addEventListener("submit", (event) => { event.preventDefault(); saveSettings(false); });
   $("test-settings").addEventListener("click", () => saveSettings(true));
   $("disconnect-provider").addEventListener("click", disconnectProvider);

@@ -101,7 +101,8 @@ class SequenceOpener:
 class ProviderConfigTest(unittest.TestCase):
     def test_catalog_is_copied_and_has_all_providers(self):
         catalog = provider_catalog()
-        self.assertEqual({x["id"] for x in catalog}, {"openai", "gemini", "anthropic", "compatible", "ollama"})
+        self.assertEqual({x["id"] for x in catalog}, {"openai", "gemini", "anthropic", "compatible", "ollama",
+                                                       "lmstudio", "mistral", "deepseek", "kimi", "qwen"})
         catalog[0]["base_url"] = "tampered"
         self.assertEqual(provider_catalog()[0]["base_url"], "https://api.openai.com/v1")
 
@@ -127,9 +128,11 @@ class ProviderConfigTest(unittest.TestCase):
                 cfg(**values)
 
     def test_official_provider_does_not_accept_custom_url(self):
-        for provider in ("openai", "gemini", "anthropic"):
+        for provider in ("openai", "gemini", "anthropic", "mistral", "deepseek", "kimi", "qwen"):
             with self.subTest(provider=provider), self.assertRaises(ValueError):
                 cfg(provider, base_url="https://example.test/v1")
+            with self.subTest(provider=provider), self.assertRaisesRegex(ValueError, "API key"):
+                cfg(provider, api_key="")
 
     def test_http_only_on_loopback_and_no_url_secrets(self):
         for url in ("http://127.0.0.1:8000/v1", "http://localhost:8000/v1", "http://[::1]:8000/v1"):
@@ -185,6 +188,54 @@ class ProviderTransportTest(unittest.TestCase):
         request = opener.calls[0][0]
         self.assertEqual(request.full_url, "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
         self.assertIn("max_tokens", json.loads(request.data))
+
+    def test_new_hosted_presets_route_text_and_images_to_selected_model(self):
+        expected = {
+            "mistral": ("https://api.mistral.ai/openai/v1", "mistral-small-latest"),
+            "deepseek": ("https://api.deepseek.com", "deepseek-flash"),
+            "kimi": ("https://api.moonshot.ai/v1", "kimi-k3.1-pro"),
+            "qwen": ("https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "qwen3-vl-plus"),
+        }
+        catalog = {item["id"]: item for item in provider_catalog()}
+        picture = screenshot("chart.png")
+        for provider, (base, model) in expected.items():
+            with self.subTest(provider=provider):
+                self.assertEqual(catalog[provider]["default_model"], model)
+                config = cfg(provider, model=model)
+                opener = Opener(completion())
+                result = ProviderTransport(config, opener=opener)(image_payload(picture, text="Read the title."))
+                request = opener.calls[0][0]
+                body = json.loads(request.data)
+                self.assertEqual(request.full_url, base + "/chat/completions")
+                self.assertEqual(request.get_header("Authorization"), "Bearer " + KEY)
+                self.assertEqual(body["response_format"], {"type": "json_object"})
+                self.assertEqual(body["model"], model)
+                self.assertIn("Be helpful.", body["messages"][0]["content"])
+                content = body["messages"][-1]["content"]
+                self.assertIn({"type": "text", "text": "Read the title."}, content)
+                self.assertIn({"type": "image_url", "image_url": {"url": "data:image/png;base64," + picture["data_base64"]}}, content)
+                self.assertEqual(json.loads(result["message"]["content"]), {"status": "ok"})
+                if provider == "deepseek":
+                    self.assertEqual(body["thinking"], {"type": "disabled"})
+                if provider == "kimi":
+                    self.assertEqual(body["max_completion_tokens"], 4096)
+                    self.assertEqual(body["reasoning_effort"], "low")
+                    self.assertNotIn("temperature", body)
+                    self.assertNotIn("max_tokens", body)
+                    self.assertEqual([m["role"] for m in body["messages"]], ["system", "user"])
+                    self.assertIn("Please send the screenshot.", json.dumps(content))
+
+    def test_local_lmstudio_uses_selected_port_and_optional_server_token(self):
+        for token in ("", KEY):
+            with self.subTest(has_token=bool(token)):
+                config = cfg("lmstudio", api_key=token, base_url="http://localhost:6789/v1/")
+                opener = Opener(completion())
+                ProviderTransport(config, opener=opener)(image_payload(text="What color is this?"))
+                request = opener.calls[0][0]
+                self.assertEqual(request.full_url, "http://localhost:6789/v1/chat/completions")
+                self.assertEqual(request.get_header("Authorization"), "Bearer " + token if token else None)
+                self.assertEqual(json.loads(request.data)["response_format"]["json_schema"]["schema"], SCHEMA)
+        self.assertEqual(cfg("lmstudio", api_key="").base_url, "http://127.0.0.1:1234/v1")
 
     def test_openai_gemini_and_compatible_images_preserve_text_and_roles(self):
         pictures = [screenshot(), screenshot("twist-second.png", b"\xff\x00\x00\xff")]
@@ -675,7 +726,7 @@ class ProviderTransportTest(unittest.TestCase):
                 sleep.assert_not_called()
 
     def test_local_language_model_server_advice_only_for_loopback(self):
-        cases = [(cfg("ollama", api_key=""), True),
+        cases = [(cfg("ollama", api_key=""), True), (cfg("lmstudio", api_key=""), True),
                  (cfg("compatible", base_url="http://127.0.0.1:8000/v1"), True),
                  (cfg("compatible", base_url="http://[::1]:8000/v1"), True),
                  (cfg("compatible"), False),
