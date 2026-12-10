@@ -165,7 +165,12 @@ func _rebuild() -> void:
 		if item.name == _pending_focus:
 			first_focus = item
 	_pending_focus = ""
-	first_focus.call_deferred("grab_focus")
+	_focus_if_current.call_deferred(weakref(first_focus))
+
+func _focus_if_current(target: WeakRef) -> void:
+	var item := target.get_ref() as Control
+	if _active and item != null and item.is_inside_tree() and item.is_visible_in_tree():
+		item.grab_focus()
 
 func _build_settings() -> void:
 	_choice_row(_t("Language", "زبان"), "language", "en", "English", "fa", "فارسی")

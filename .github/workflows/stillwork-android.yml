@@ -93,14 +93,15 @@ jobs:
           export/android/debug_keystore_pass = "android"
           EOF
       - name: Import and test the game
+        timeout-minutes: 4
         shell: bash
         run: |
           set -euo pipefail
           test -f project.godot
           godot --headless --path . --import 2>&1 | tee "$RUNNER_TEMP/stillwork-import.log"
-          if grep -q '^SCRIPT ERROR:' "$RUNNER_TEMP/stillwork-import.log"; then exit 1; fi
+          if grep -Eq '^(SCRIPT ERROR|ERROR):' "$RUNNER_TEMP/stillwork-import.log"; then exit 1; fi
           godot --headless --path . --script res://tests/smoke_test.gd -- --stillwork-test --ui 2>&1 | tee "$RUNNER_TEMP/stillwork-tests.log"
-          if grep -q '^SCRIPT ERROR:' "$RUNNER_TEMP/stillwork-tests.log"; then exit 1; fi
+          if grep -Eq '^(SCRIPT ERROR|ERROR):' "$RUNNER_TEMP/stillwork-tests.log"; then exit 1; fi
           grep -Eq 'Stillwork: [1-9][0-9]* checks, 0 failures\.' "$RUNNER_TEMP/stillwork-tests.log"
       - name: Export APK and verify package and signature
         shell: bash
