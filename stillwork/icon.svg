@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="night" x2=".65" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#304058"/><stop offset="1" stop-color="#152537"/>
+    </linearGradient>
+    <linearGradient id="rim" x2=".45" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#ffe1aa"/><stop offset="1" stop-color="#c47e58"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="url(#night)"/>
+  <rect x="7" y="7" width="114" height="114" rx="23" fill="none" stroke="#b08b68" stroke-width="1.8"/>
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <path d="M30 98h65m-62-2 25-31 20 31m-21-1 3-29m21 29 13-45" fill="none" stroke="#b98159" stroke-width="5"/>
+    <g stroke="#dda574" stroke-width="2.9">
+      <path d="M58 30v62M27 61h62M36 39l44 44M36 83l44-44M46 32l24 58M29 49l58 24M29 73l58-24M46 90l24-58"/>
+    </g>
+    <circle cx="58" cy="61" r="30.5" fill="none" stroke="#795b4e" stroke-width="7"/>
+    <circle cx="58" cy="61" r="32" fill="none" stroke="url(#rim)" stroke-width="3.2"/>
+    <circle cx="58" cy="61" r="27.7" fill="none" stroke="#d49c6b" stroke-width="1.3"/>
+    <path d="m61 29 37 22-21 34" fill="none" stroke="#edd1a1" stroke-width="1.8"/>
+    <path d="M88 49h13v5H88z" fill="#c9845e" stroke="#f0c995" stroke-width="1.7"/>
+    <path d="M78 66h22" stroke="#e8b981" stroke-width="4.4"/>
+    <circle cx="58" cy="61" r="6" fill="#b57953" stroke="#ffe3b2" stroke-width="2"/>
+  </g>
+  <path d="m96 18 1.8 5.2L103 25l-5.2 1.8L96 32l-1.8-5.2L89 25l5.2-1.8z" fill="#ffe3b2"/>
+</svg>

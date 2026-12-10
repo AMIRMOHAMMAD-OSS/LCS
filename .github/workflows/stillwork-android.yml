@@ -1,0 +1,149 @@
+name: Build Stillwork for Android
+
+on:
+  push:
+    branches: [stillwork-android-20261210]
+    paths:
+      - 'stillwork/**'
+      - '.github/workflows/stillwork-android.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: stillwork
+    timeout-minutes: 40
+    env:
+      GODOT_TAG: 4.3-stable
+      BUILD_TOOLS: 34.0.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: stillwork
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android platform and build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          "$sdkmanager" --sdk_root="$ANDROID_HOME" platform-tools "platforms;android-34" "build-tools;$BUILD_TOOLS"
+      - name: Install the official Godot editor and Android template
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          base="https://github.com/godotengine/godot-builds/releases/download/$GODOT_TAG"
+          editor="Godot_v${GODOT_TAG}_linux.x86_64"
+          tools="${editor}.zip"
+          templates="Godot_v${GODOT_TAG}_export_templates.tpz"
+          for file in SHA512-SUMS.txt "$tools" "$templates"; do
+            curl --fail --location --retry 3 --output "$file" "$base/$file"
+          done
+          python3 - "$tools" "$templates" <<'PY'
+          import hashlib, pathlib, sys
+          sums = {}
+          for line in pathlib.Path("SHA512-SUMS.txt").read_text().splitlines():
+              parts = line.split(maxsplit=1)
+              if len(parts) == 2:
+                  sums[pathlib.Path(parts[1].lstrip("*")).name] = parts[0].lower()
+          for name in sys.argv[1:]:
+              with open(name, "rb") as stream:
+                  actual = hashlib.file_digest(stream, "sha512").hexdigest()
+              if sums.get(name) != actual:
+                  raise SystemExit(f"Checksum mismatch for {name}")
+          PY
+          mkdir -p "$RUNNER_TEMP/godot-bin"
+          unzip -q "$tools" "$editor" -d "$RUNNER_TEMP/godot-bin"
+          mv "$RUNNER_TEMP/godot-bin/$editor" "$RUNNER_TEMP/godot-bin/godot"
+          chmod +x "$RUNNER_TEMP/godot-bin/godot"
+          echo "$RUNNER_TEMP/godot-bin" >> "$GITHUB_PATH"
+          template_dir="$HOME/.local/share/godot/export_templates/4.3.stable"
+          mkdir -p "$template_dir"
+          unzip -j -q "$templates" templates/android_debug.apk -d "$template_dir"
+      - name: Configure the Android toolchain and test key
+        env:
+          STORED_KEY: ${{ secrets.STILLWORK_DEBUG_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/stillwork-debug.keystore"
+          if [[ -n "$STORED_KEY" ]]; then
+            printf '%s' "$STORED_KEY" | base64 --decode > "$key"
+          else
+            keytool -genkeypair -storetype JKS -keystore "$key" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Stillwork Debug"
+          fi
+          chmod 600 "$key"
+          mkdir -p "$HOME/.config/godot"
+          cat > "$HOME/.config/godot/editor_settings-4.3.tres" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+          [resource]
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/debug_keystore = "$key"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+      - name: Import and test the game
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f project.godot
+          godot --headless --path . --import 2>&1 | tee "$RUNNER_TEMP/stillwork-import.log"
+          if grep -q '^SCRIPT ERROR:' "$RUNNER_TEMP/stillwork-import.log"; then exit 1; fi
+          godot --headless --path . --script res://tests/smoke_test.gd -- --stillwork-test --ui 2>&1 | tee "$RUNNER_TEMP/stillwork-tests.log"
+          if grep -q '^SCRIPT ERROR:' "$RUNNER_TEMP/stillwork-tests.log"; then exit 1; fi
+          grep -Eq 'Stillwork: [1-9][0-9]* checks, 0 failures\.' "$RUNNER_TEMP/stillwork-tests.log"
+      - name: Export APK and verify package and signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/Stillwork.apk"
+          godot --headless --path . --export-debug Android "$out"
+          bindir="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+          "$bindir/apksigner" verify --verbose --print-certs "$out"
+          "$bindir/aapt" dump badging "$out" > "$RUNNER_TEMP/stillwork-badging.txt"
+          grep -F "package: name='org.stillwork.workshop'" "$RUNNER_TEMP/stillwork-badging.txt"
+          grep -E '^native-code: .*arm64-v8a' "$RUNNER_TEMP/stillwork-badging.txt"
+          grep -E '^native-code: .*armeabi-v7a' "$RUNNER_TEMP/stillwork-badging.txt"
+          grep -F "android.permission.VIBRATE" "$RUNNER_TEMP/stillwork-badging.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Stillwork-Android
+          path: ${{ runner.temp }}/Stillwork.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  deliver:
+    needs: apk
+    if: github.ref == 'refs/heads/stillwork-android-20261210'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: stillwork-android-20261210
+          sparse-checkout: stillwork-builds
+      - uses: actions/download-artifact@v4
+        with:
+          name: Stillwork-Android
+          path: stillwork-builds
+      - name: Save verified APK on the game build branch
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add --sparse -f stillwork-builds/Stillwork.apk
+          if ! git diff --cached --quiet; then
+            git commit -m 'Attach verified Stillwork Android APK'
+            git push origin HEAD:refs/heads/stillwork-android-20261210
+          fi
