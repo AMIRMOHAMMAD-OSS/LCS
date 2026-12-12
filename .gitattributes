@@ -1,5 +1,4 @@
-CT2_old_runs.zip filter=lfs diff=lfs merge=lfs -text
-
-studio/** text eol=lf
-studio/bundled_assets/** -text
-studio/*.zip binary
+h100.* binary
+report.* binary
+results/cpu.* binary
+restore.sh text eol=lf
